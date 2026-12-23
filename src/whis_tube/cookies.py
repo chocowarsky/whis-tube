@@ -22,7 +22,8 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger("whis-tube.cookies")
 
 MAX_COOKIES_BYTES = 5 * 1024 * 1024
-_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_PREFIX = b"\x00\x64\xff\x9b" + b"\x00" * 8
+_V4_COMPAT_PREFIX = b"\x00" * 12
 
 _AUTH_ERROR_MARKERS = (
     "sign in to confirm you",
@@ -95,34 +96,45 @@ def validate_http_url(url: str) -> str:
     return cleaned
 
 
-def _is_public_ip_obj(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True only when an IPv4/IPv6 address object is globally routable and non-reserved."""
-    if isinstance(addr, ipaddress.IPv4Address):
-        if addr in _CGNAT_NET:
-            return False
-        return addr.is_global and not (
-            addr.is_private
-            or addr.is_loopback
-            or addr.is_link_local
-            or addr.is_multicast
-            or addr.is_reserved
-            or addr.is_unspecified
-        )
-    if addr.ipv4_mapped is not None:
-        return _is_public_ip_obj(addr.ipv4_mapped)
-    if addr.sixtofour is not None:
-        return _is_public_ip_obj(addr.sixtofour)
-    if addr.teredo is not None:
-        server_ip, client_ip = addr.teredo
-        return _is_public_ip_obj(server_ip) and _is_public_ip_obj(client_ip)
-    return addr.is_global and not (
-        addr.is_private
+def _is_non_routable_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IP address is private, special-use, or otherwise non-public."""
+    return (
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
         or addr.is_reserved
         or addr.is_unspecified
     )
+
+
+def _extract_embedded_ipv4(addr: ipaddress.IPv6Address) -> Optional[ipaddress.IPv4Address]:
+    """Extract embedded IPv4 address from mapped, 6to4, NAT64, or deprecated v4-compatible IPv6."""
+    if addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    if addr.sixtofour is not None:
+        return addr.sixtofour
+    raw = addr.packed
+    if raw[:12] in (_NAT64_PREFIX, _V4_COMPAT_PREFIX):
+        return ipaddress.IPv4Address(raw[12:])
+    return None
+
+
+def _is_public_ip_obj(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only when an IPv4/IPv6 address object is globally routable and non-reserved."""
+    if isinstance(addr, ipaddress.IPv4Address):
+        # Block RFC 6598 shared/CGNAT space (first octet 100, second octet 64..127)
+        if addr.packed[0] == 100 and 64 <= addr.packed[1] <= 127:
+            return False
+        return not _is_non_routable_ip(addr)
+    if addr.teredo is not None:
+        server_ip, client_ip = addr.teredo
+        return _is_public_ip_obj(server_ip) and _is_public_ip_obj(client_ip)
+    embedded_v4 = _extract_embedded_ipv4(addr)
+    if embedded_v4 is not None:
+        return _is_public_ip_obj(embedded_v4)
+    return not _is_non_routable_ip(addr)
 
 
 def _is_global_ip_str(ip_str: str) -> bool:

@@ -657,6 +657,8 @@ class TestSecurityHardeningAndBugFixes(unittest.TestCase):
             "http://100.100.100.200/latest/meta-data/",
             "http://[2002:7f00:0001::]/",
             "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[::127.0.0.1]/",
         ):
             with self.assertRaises(ValueError):
                 validate_public_http_url(blocked)
