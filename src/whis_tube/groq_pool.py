@@ -296,11 +296,12 @@ class KeyPool:
                         "limit": kind,
                         "until_iso": datetime.datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M:%S"),
                     }
+            tmp = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
             try:
-                tmp = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
                 tmp.write_text(json.dumps(st, indent=1), encoding="utf-8")
                 os.replace(tmp, self.state_path)
             except OSError as err:
+                tmp.unlink(missing_ok=True)
                 logger.debug(f"Failed to save key state: {err}")
 
     def live(self) -> int:

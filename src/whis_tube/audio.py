@@ -24,9 +24,8 @@ from .config import (
     SEARCH_FWD_S,
     SILENCE_THRESHOLDS_DB,
     TARGET_CHUNK_S,
-    YTDLP_BASE,
 )
-from .runtime import ensure_runtime_binaries
+from .runtime import ensure_runtime_binaries, format_ytdlp_error, get_ytdlp_base, validate_http_url
 from .code_switch import (
     build_whisper_prompt,
     extract_metadata_terms,
@@ -56,7 +55,15 @@ logger = logging.getLogger("whis-tube.audio")
 
 def get_video_info(url: str) -> Dict[str, Any]:
     """Fetch video metadata via yt-dlp."""
-    res = run_command(YTDLP_BASE + ["--dump-json", "--", url], check=True)
+    safe_url = validate_http_url(url)
+    res = run_command(get_ytdlp_base() + ["--dump-json", "--", safe_url], check=False)
+    if res.returncode != 0:
+        raise RuntimeError(
+            format_ytdlp_error(
+                RuntimeError(f"yt-dlp exited with code {res.returncode}"),
+                res.stderr or "",
+            )
+        )
     return json.loads(res.stdout)
 
 
@@ -109,7 +116,8 @@ def pick_audio_format(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[str, Any]]:
     """Download highest-fidelity raw audio track with caching."""
-    vid = info["id"]
+    safe_url = validate_http_url(url)
+    vid = sanitize_filename(str(info.get("id") or "video"))
     fmt = pick_audio_format(info)
     attempts: List[Tuple[str, List[str], bool]] = []
     if fmt:
@@ -117,6 +125,7 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
     attempts.append(("bestaudio", [], False))
     attempts.append(("ba/18/b", ["--extractor-args", "youtube:player_client=android"], True))
 
+    last_stderr = ""
     for fsel, extra, degraded in attempts:
         tag = re.sub(r"[^A-Za-z0-9-]", "_", fsel)
         cached = [
@@ -131,7 +140,7 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
         else:
             logger.info(f"Downloading audio with format selector '{fsel}'...")
             p = run_command(
-                YTDLP_BASE + extra + ["-f", fsel, "-o", str(SCRATCH_DIR / f"yt_{vid}.{tag}.%(ext)s"), "--", url],
+                get_ytdlp_base() + extra + ["-f", fsel, "-o", str(SCRATCH_DIR / f"yt_{vid}.{tag}.%(ext)s"), "--", safe_url],
                 check=False,
             )
             files = [
@@ -139,7 +148,8 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
                 if not c.name.endswith((".part", ".ytdl", ".flac"))
             ]
             if p.returncode != 0 or not files:
-                logger.warning(f"Audio download attempt failed: {(p.stderr or '').strip().splitlines()[-1:]}")
+                last_stderr = p.stderr or ""
+                logger.warning(f"Audio download attempt failed: {last_stderr.strip().splitlines()[-1:]}")
                 continue
             path = files[0]
 
@@ -201,7 +211,12 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
             logger.warning("Using degraded progressive fallback audio.")
         return path, meta
 
-    raise RuntimeError(f"All audio download attempts failed for {vid}")
+    raise RuntimeError(
+        format_ytdlp_error(
+            RuntimeError(f"All audio download attempts failed for {vid}"),
+            last_stderr,
+        )
+    )
 
 
 def to_flac16k(src: pathlib.Path) -> pathlib.Path:
@@ -398,8 +413,12 @@ def _resolve_confined_path(base_dir: pathlib.Path, filename: str) -> pathlib.Pat
 
 def _atomic_json(path: pathlib.Path, obj: Any) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _ckpt_dir(vid: str) -> pathlib.Path:
@@ -477,9 +496,25 @@ def prune_scratch_cache(retention_days: int = SCRATCH_RETENTION_DAYS) -> int:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    """Check whether a local process ID is still running."""
+    """Check whether a local process ID is still running (Win32-safe)."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True

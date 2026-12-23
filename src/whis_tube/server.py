@@ -32,9 +32,15 @@ from .audit import (
     format_audit_result as _format_audit_result,
     scaffold_channel_workspace as _scaffold_channel_workspace,
 )
-from .config import DEFAULT_KEYS_PATH, MODEL, REPO_ROOT, YTDLP_BASE
+from .config import DEFAULT_KEYS_PATH, MODEL, REPO_ROOT
 from .groq_pool import KeyPool, QuotaExhausted, load_groq_keys_with_sources
-from .runtime import ensure_runtime_binaries, is_binary_working
+from .runtime import (
+    ensure_runtime_binaries,
+    format_youtube_cookies_guide,
+    import_cookies_file,
+    inspect_youtube_cookies,
+    is_binary_working,
+)
 from .utils import (
     classify_asset_type,
     fmt_ts,
@@ -279,9 +285,40 @@ async def list_channel_videos(
 # ── Tool 5: check_groq_quota ────────────────────────────────────────────────
 
 
+def _format_cookie_status_summary(cstatus: dict) -> tuple[str, str]:
+    js_str = (
+        f"{cstatus['js_runtime']} ({cstatus['js_runtime_source']})"
+        if cstatus.get("js_runtime")
+        else "MISSING (install Node.js or Deno for full YouTube format extraction)"
+    )
+    if cstatus.get("configured"):
+        if cstatus["mode"] == "browser":
+            ck_str = f"OK (browser: {cstatus['browser']})"
+        elif cstatus.get("valid_format") and cstatus.get("has_youtube_domain"):
+            ck_str = f"OK ({cstatus['source']}: {cstatus['path']}, {cstatus['size_bytes']} bytes)"
+        else:
+            ck_str = (
+                f"WARNING (file present at {cstatus['path']} but invalid/missing YouTube domain; "
+                "re-export via setup_youtube_cookies(action='guide'))"
+            )
+    else:
+        cands = cstatus.get("candidate_downloads") or []
+        if cands:
+            ck_str = (
+                f"Not configured — exported cookie file detected in Downloads ({cands[0]}). "
+                "Run `setup_youtube_cookies(action='import')` or `python3 bootstrap.py --import-cookies`."
+            )
+        else:
+            ck_str = (
+                "Not configured (optional — run `setup_youtube_cookies(action='guide')` or "
+                "`python3 bootstrap.py --cookies-guide` if YouTube asks to sign in)"
+            )
+    return js_str, ck_str
+
+
 @mcp.tool()
 async def check_groq_quota() -> str:
-    """Inspect Groq API key pool status, binary readiness, active key counts, and cooldown timers."""
+    """Inspect Groq API key pool status, binary readiness, JS runtime, YouTube cookies, and cooldown timers."""
     try:
         ff_ok = bool(is_binary_working("ffmpeg", "-version"))
         fp_ok = bool(is_binary_working("ffprobe", "-version"))
@@ -291,6 +328,8 @@ async def check_groq_quota() -> str:
             f"ffprobe={'OK' if fp_ok else 'MISSING'}, "
             f"yt-dlp={'OK' if yt_ok else 'MISSING'}"
         )
+        cstatus = inspect_youtube_cookies()
+        js_str, ck_str = _format_cookie_status_summary(cstatus)
 
         keys, sources = load_groq_keys_with_sources()
         if not keys:
@@ -299,7 +338,9 @@ async def check_groq_quota() -> str:
                 f"⚠️ No valid Groq API keys detected.\n\n"
                 f"- **Primary (Project-Local):** Open `{local_keys_file}`, paste your `gsk_...` key(s), and save.\n"
                 f"- **Global Fallback:** `{DEFAULT_KEYS_PATH}` or `GROQ_API_KEY` env var.\n"
-                f"- **Runtime Binaries:** {bin_summary}"
+                f"- **Runtime Binaries:** {bin_summary}\n"
+                f"- **JS Runtime:** {js_str}\n"
+                f"- **YouTube Cookies:** {ck_str}"
             )
 
         pool = KeyPool(keys)
@@ -311,6 +352,8 @@ async def check_groq_quota() -> str:
             f"- **Active Model:** `{MODEL}`",
             f"- **Key Sources:** {', '.join(sources) if sources else 'configured'}",
             f"- **Runtime Binaries:** {bin_summary}",
+            f"- **JS Runtime:** {js_str}",
+            f"- **YouTube Cookies:** {ck_str}",
             f"- **Keys Ready:** {ready_count} / {len(keys)}\n",
             "| Key ID | Status | Cooldown Remaining | Reset Time |",
             "| :--- | :--- | :--- | :--- |",
@@ -425,6 +468,72 @@ async def audit_research_report(
         return f"❌ Failed to audit research report: {exc}"
 
 
+# ── Tool 8: setup_youtube_cookies ───────────────────────────────────────────
+
+
+@mcp.tool()
+async def setup_youtube_cookies(
+    action: str = "status",
+    source_path: str = "",
+    move: bool = True,
+) -> str:
+    """Check, guide, or safely import YouTube Netscape cookies.txt (never reads or exposes cookie values).
+
+    Args:
+        action: One of:
+            - 'status': Inspect cookie & JS runtime readiness and detect exported files in Downloads.
+            - 'guide': Show step-by-step OS-aware instructions for exporting YouTube cookies safely.
+            - 'import': Validate and move/copy an exported Netscape cookies.txt file into the safe default path.
+        source_path: Optional explicit path to an exported cookies.txt file (used when action='import').
+                     If omitted, auto-selects the newest valid *cookie*.txt file in ~/Downloads.
+        move: If True (default), move the source file out of Downloads; if False, copy it instead.
+    """
+    act = (action or "status").strip().lower()
+    if act == "guide":
+        return format_youtube_cookies_guide()
+
+    if act == "import":
+        try:
+            res = import_cookies_file(source_path=source_path, move=move)
+            verb = "Moved" if res["moved"] else "Copied"
+            return (
+                f"✅ **YouTube Cookies Imported Successfully**\n\n"
+                f"- **Action:** {verb} into safe local path (outside git repo)\n"
+                f"- **Target Path:** `{res['target_path']}`\n"
+                f"- **File Size:** {res['size_bytes']} bytes\n"
+                f"- **YouTube/Google Domain Verified:** {'Yes' if res['has_youtube_domain'] else 'No'}\n"
+                f"- **Security:** Cookie contents were NOT read into chat or logged."
+            )
+        except Exception as exc:
+            return f"❌ Failed to import YouTube cookies: {exc}"
+
+    if act != "status":
+        return "❌ Invalid action. Use 'status', 'guide', or 'import'."
+
+    cstatus = inspect_youtube_cookies()
+    js_str, ck_str = _format_cookie_status_summary(cstatus)
+    lines = [
+        "🍪 **YouTube Cookies & JS Runtime Status**\n",
+        f"- **Configured:** {'Yes' if cstatus['configured'] else 'No'}",
+        f"- **Status:** {ck_str}",
+        f"- **Default Target Path:** `{cstatus['default_target']}`",
+        f"- **JS Runtime:** {js_str}",
+    ]
+    cands = cstatus.get("candidate_downloads") or []
+    if cands:
+        lines.append(f"- **Exported Cookie Files Found in Downloads:** {', '.join(f'`{c}`' for c in cands)}")
+        lines.append(
+            "- **Recommended Next Step:** Call `setup_youtube_cookies(action=\"import\")` "
+            "or run `python3 bootstrap.py --import-cookies`."
+        )
+    elif not cstatus["configured"]:
+        lines.append(
+            "- **Recommended Next Step:** Call `setup_youtube_cookies(action=\"guide\")` "
+            "or run `python3 bootstrap.py --cookies-guide`."
+        )
+    return "\n".join(lines)
+
+
 def _run_bootstrap(doctor_only: bool = False) -> int:
     bootstrap_file = REPO_ROOT / "bootstrap.py"
     if bootstrap_file.is_file():
@@ -492,6 +601,17 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-frames", type=int, default=0, help="Override minimum embedded frame count for --audit-report.")
     parser.add_argument("--min-words", type=int, default=0, help="Override minimum report word count for --audit-report.")
     parser.add_argument("--allow-720p", action="store_true", help="Allow 720p frames instead of requiring 1920x1080.")
+    parser.add_argument("--cookies-status", action="store_true", help="Inspect YouTube cookies and JS runtime readiness.")
+    parser.add_argument("--cookies-guide", action="store_true", help="Show step-by-step guide to export YouTube cookies safely.")
+    parser.add_argument(
+        "--import-cookies",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Validate and import an exported Netscape YouTube cookies.txt file (auto-scans Downloads if PATH omitted).",
+    )
+    parser.add_argument("--copy-cookies", action="store_true", help="Copy instead of moving when used with --import-cookies.")
     return parser
 
 
@@ -511,6 +631,18 @@ def main():
     output: Optional[str] = None
     if args.check_quota:
         output = asyncio.run(check_groq_quota())
+    elif args.cookies_status:
+        output = asyncio.run(setup_youtube_cookies(action="status"))
+    elif args.cookies_guide:
+        output = asyncio.run(setup_youtube_cookies(action="guide"))
+    elif args.import_cookies is not None:
+        output = asyncio.run(
+            setup_youtube_cookies(
+                action="import",
+                source_path=args.import_cookies,
+                move=not args.copy_cookies,
+            )
+        )
     elif args.info:
         output = asyncio.run(get_video_info(args.info))
     elif args.list_channel:

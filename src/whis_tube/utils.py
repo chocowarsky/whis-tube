@@ -9,8 +9,7 @@ import re
 import subprocess
 from typing import Any, Dict, List, Optional
 
-from .config import YTDLP_BASE
-from .runtime import ensure_runtime_binaries
+from .runtime import ensure_runtime_binaries, format_ytdlp_error, get_ytdlp_base, validate_http_url
 
 
 def fmt_ts(seconds: float) -> str:
@@ -38,12 +37,12 @@ def parse_ts(ts: str) -> float:
             parts = ts.split(":")
             if len(parts) == 3:
                 hours, minutes, seconds = map(float, parts)
-                if minutes >= 60 or seconds >= 60:
+                if hours < 0 or minutes < 0 or seconds < 0 or minutes >= 60 or seconds >= 60:
                     raise ValueError
                 value = hours * 3600 + minutes * 60 + seconds
             elif len(parts) == 2:
                 minutes, seconds = map(float, parts)
-                if seconds >= 60:
+                if minutes < 0 or seconds < 0 or seconds >= 60:
                     raise ValueError
                 value = minutes * 60 + seconds
             else:
@@ -147,8 +146,16 @@ def list_channel_videos(
     Filters out YouTube Shorts (<60s) by default.
     Sorts chronologically (oldest_first) or newest_first.
     """
-    cmd = YTDLP_BASE + ["--flat-playlist", "-J", "--", channel_url]
-    res = run_command(cmd, check=True)
+    safe_url = validate_http_url(channel_url)
+    cmd = get_ytdlp_base() + ["--flat-playlist", "-J", "--", safe_url]
+    res = run_command(cmd, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(
+            format_ytdlp_error(
+                RuntimeError(f"yt-dlp exited with code {res.returncode}"),
+                res.stderr or "",
+            )
+        )
     data = json.loads(res.stdout)
     entries = data.get("entries") or []
 

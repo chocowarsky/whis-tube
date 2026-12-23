@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Zero-sudo local YouTube verbatim transcription (Groq Whisper Large V3) & 1080p keyframe intelligence MCP server + research skill.",
-    "version": "1.3.0"
+    "version": "1.4.0"
   },
   "plugins": [
     {
       "name": "whis-tube",
       "source": "./",
       "description": "Verbatim YouTube transcription, bilingual code-switching, 1080p keyframe extraction, and deterministic research report auditing.",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "author": {
         "name": "chocowarsky"
       },

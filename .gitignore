@@ -39,6 +39,10 @@ transcripts/
 *.pem
 *.key
 keys.local.json
+cookies.txt
+*_cookies.txt
+cookies.json
+*_cookies.json
 
 # Local custom code-switching presets & lexicons
 lexicon.json

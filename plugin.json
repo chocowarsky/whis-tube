@@ -1,7 +1,7 @@
 {
   "name": "whis-tube",
   "displayName": "Whis-Tube (YouTube Whisper)",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "High-fidelity YouTube verbatim transcription (Groq Whisper Large V3), bilingual code-switching, 1080p HLS keyframe extraction, and deterministic research report auditing.",
   "logo": "assets/logo.svg",
   "author": {
@@ -9,6 +9,7 @@
   },
   "repository": "https://github.com/chocowarsky/whis-tube",
   "suggestedPrompts": [
+    "Guide me to connect my YouTube cookies safely so yt-dlp avoids bot checks",
     "Transcribe this YouTube video verbatim with timestamps and code-switching",
     "Extract a 1080p keyframe from this YouTube video at a specific timestamp",
     "List and research all videos from this YouTube channel chronologically"

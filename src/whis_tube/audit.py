@@ -317,7 +317,11 @@ def _detect_duration_seconds(report_text: str, raw_json_path: Optional[pathlib.P
         except Exception:
             pass
 
-    m = re.search(r"(?:Durasi|Duration)\s*:\*\*\s*(\d{2}:\d{2}:\d{2})", report_text, re.IGNORECASE)
+    m = re.search(
+        r"(?:Durasi|Duration)(?:\s+Total)?\s*:\*\*\s*`?(\d{2}:\d{2}:\d{2})`?",
+        report_text,
+        re.IGNORECASE,
+    )
     if m:
         try:
             return int(parse_ts(m.group(1)))
@@ -408,8 +412,21 @@ def _check_frames(
     non_1080p: List[str] = []
     dims_seen: set[str] = set()
 
+    frames_dir_resolved = frames_dir.resolve() if frames_dir.is_dir() else frames_dir.absolute()
     for fname in unique_embedded:
-        fpath = frames_dir / fname
+        if (
+            not fname
+            or "/" in fname
+            or "\\" in fname
+            or ".." in fname
+            or pathlib.Path(fname).name != fname
+        ):
+            errors.append(f"Unsafe frame path traversal rejected: frames/{fname}")
+            continue
+        fpath = (frames_dir / fname).resolve()
+        if frames_dir_resolved not in fpath.parents:
+            errors.append(f"Frame path escapes frames/ directory: frames/{fname}")
+            continue
         if not fpath.is_file() or fpath.stat().st_size == 0:
             missing_files.append(fname)
             continue
@@ -509,10 +526,21 @@ def _resolve_transcript_paths(
         t_md = pathlib.Path(explicit_transcript).expanduser().resolve()
         return t_md, t_md.with_name(t_md.stem + "_raw.json")
 
+    channel_root: Optional[pathlib.Path] = None
+    if len(report_path.parents) >= 3 and report_path.parent.parent.name == "analysis":
+        channel_root = report_path.parent.parent.parent.resolve()
+
     for m in _MD_LINK_RE.finditer(report_text):
         target = m.group(1).strip()
         if "raw-transcripts/" in target and target.endswith(".md"):
+            if (
+                target.startswith(("/", "\\", "file://"))
+                or re.match(r"^[A-Za-z]:[/\\]", target)
+            ):
+                continue
             resolved = (report_path.parent / target).resolve()
+            if channel_root is not None and channel_root not in resolved.parents:
+                continue
             return resolved, resolved.with_name(resolved.stem + "_raw.json")
     return None, None
 

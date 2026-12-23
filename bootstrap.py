@@ -6,9 +6,11 @@ Uses ONLY Python standard library modules so any AI agent or developer can run:
 without sudo, apt, brew, pip, or interactive prompts.
 
 Modes:
-    python3 bootstrap.py            # Install/repair local binaries, venv, key vault & MCP config
-    python3 bootstrap.py --doctor   # Inspect binary, Python env, key pool & MCP readiness
-    python3 bootstrap.py --serve    # Silently ensure runtime is ready, then launch MCP stdio server
+    python3 bootstrap.py                   # Install/repair binaries, venv, key vault & MCP config
+    python3 bootstrap.py --doctor          # Inspect binary, Python env, key pool, JS runtime & cookies
+    python3 bootstrap.py --cookies-guide   # Show step-by-step YouTube cookies export instructions
+    python3 bootstrap.py --import-cookies  # Validate & import exported cookies.txt safely
+    python3 bootstrap.py --serve           # Silently ensure runtime is ready, then launch MCP stdio server
 """
 
 from __future__ import annotations
@@ -34,6 +36,17 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent
 BIN_DIR = REPO_ROOT / ".bin"
 VENV_DIR = REPO_ROOT / ".venv"
 LOCAL_BIN = pathlib.Path.home() / ".local" / "bin"
+
+_SRC_DIR = str(REPO_ROOT / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from whis_tube.cookies import (  # noqa: E402
+    format_youtube_cookies_guide as _shared_format_cookies_guide,
+    import_cookies_file as _shared_import_cookies_file,
+    inspect_youtube_cookies as _shared_inspect_cookies,
+    is_working_binary as _shared_is_working_binary,
+)
 
 PLACEHOLDER_TOKENS = ("PASTE", "YOUR", "EXAMPLE", "PLACEHOLDER", "HERE", "XXXX", "REDACT", "<", ">")
 
@@ -76,37 +89,7 @@ def _prepend_path(directory: pathlib.Path) -> None:
 
 def is_working_binary(path_or_name: str | pathlib.Path, version_arg: str = "--version") -> Optional[pathlib.Path]:
     """Return resolved Path if executable exists (not a broken symlink) and passes version check."""
-    raw = str(path_or_name)
-    candidates: List[pathlib.Path] = []
-
-    if isinstance(path_or_name, pathlib.Path) or os.sep in raw or (os.altsep and os.altsep in raw):
-        candidates.append(pathlib.Path(raw))
-    else:
-        local_bin_candidate = BIN_DIR / _exe_name(raw)
-        if local_bin_candidate.exists():
-            candidates.append(local_bin_candidate)
-        found = shutil.which(raw)
-        if found:
-            candidates.append(pathlib.Path(found))
-
-    for cand in candidates:
-        try:
-            if not cand.exists() or not cand.is_file():
-                continue
-            if os.name != "nt" and not os.access(cand, os.X_OK):
-                continue
-            res = subprocess.run(
-                [str(cand), version_arg],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if res.returncode == 0:
-                return cand.resolve()
-        except Exception:
-            continue
-    return None
+    return _shared_is_working_binary(path_or_name, bin_dir=BIN_DIR, version_arg=version_arg)
 
 
 def _sync_local_bin_symlink(binary_path: pathlib.Path, name: str) -> None:
@@ -156,21 +139,33 @@ def _download_file(url: str, dest: pathlib.Path, quiet: bool = False) -> None:
 def _safe_extract_tar(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
     dest_resolved = dest_dir.resolve()
     with tarfile.open(archive, "r:*") as tf:
+        safe_members = []
         for member in tf.getmembers():
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"Unsafe tar member type rejected (non-regular/link): {member.name}")
             target = (dest_dir / member.name).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise RuntimeError(f"Unsafe tar member path detected: {member.name}")
-        tf.extractall(dest_dir)
+            safe_members.append(member)
+        if sys.version_info >= (3, 12):
+            tf.extractall(dest_dir, members=safe_members, filter="data")
+        else:
+            tf.extractall(dest_dir, members=safe_members)
 
 
 def _safe_extract_zip(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
     dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(archive, "r") as zf:
+        safe_infos = []
         for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise RuntimeError(f"Unsafe zip symlink entry rejected: {info.filename}")
             target = (dest_dir / info.filename).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise RuntimeError(f"Unsafe zip member path detected: {info.filename}")
-        zf.extractall(dest_dir)
+            safe_infos.append(info)
+        zf.extractall(dest_dir, members=safe_infos)
 
 
 def _extract_binaries_from_tree(
@@ -373,8 +368,8 @@ def ensure_venv(uv_path: pathlib.Path, quiet: bool = False) -> pathlib.Path:
     _log("Syncing Python dependencies into .venv via uv...", quiet=quiet)
     out_stream = sys.stderr if quiet else None
     commands = [
-        [str(uv_path), "sync", "--directory", str(REPO_ROOT)],
-        [str(uv_path), "sync", "--directory", str(REPO_ROOT), "--python", "3.12"],
+        [str(uv_path), "sync", "--no-build", "--directory", str(REPO_ROOT)],
+        [str(uv_path), "sync", "--no-build", "--directory", str(REPO_ROOT), "--python", "3.12"],
     ]
     last_rc = 1
     for cmd in commands:
@@ -385,6 +380,18 @@ def ensure_venv(uv_path: pathlib.Path, quiet: bool = False) -> pathlib.Path:
             return venv_py
 
     raise RuntimeError(f"uv sync failed (exit code {last_rc})")
+
+
+def _inspect_cookies_status() -> Dict[str, object]:
+    return _shared_inspect_cookies(repo_root=REPO_ROOT)
+
+
+def _import_cookies_file(source_path: str = "", move: bool = True) -> Dict[str, object]:
+    return _shared_import_cookies_file(source_path=source_path, move=move)
+
+
+def _format_cookies_guide() -> str:
+    return _shared_format_cookies_guide()
 
 
 def ensure_keys_protection(quiet: bool = False) -> pathlib.Path:
@@ -438,19 +445,46 @@ def ensure_keys_protection(quiet: bool = False) -> pathlib.Path:
         hooks_dir = git_dir / "hooks"
         hooks_dir.mkdir(parents=True, exist_ok=True)
         pre_commit = hooks_dir / "pre-commit"
-        hook_script = """#!/usr/bin/env python3
+        hook_script = r"""#!/bin/sh
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+PY=""
+if [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
+    PY="$REPO_ROOT/.venv/Scripts/python.exe"
+elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    PY="$REPO_ROOT/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+    PY="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+    PY="python"
+fi
+
+if [ -z "$PY" ]; then
+    echo "ERROR: Python interpreter not found for whis-tube pre-commit secret guard." >&2
+    exit 1
+fi
+
+exec "$PY" - <<'PYEOF'
 import re, subprocess, sys
 
-PLACEHOLDERS = ("PASTE", "YOUR", "EXAMPLE", "PLACEHOLDER", "HERE", "XXXX", "REDACT", "<", ">")
-KEY_RE = re.compile(r"gsk_[A-Za-z0-9_-]{25,}")
+PLACEHOLDERS = ("PASTE", "YOUR", "EXAMPLE", "PLACEHOLDER", "HERE", "XXXX", "REDACT", "FAKE", "DUMMY", "<", ">")
+KEY_RE = re.compile(r"gsk_[A-Za-z0-9_-]{20,}")
+COOKIE_NAME_RE = re.compile(r"(^|[\\/]).*cookies?.*\.(txt|json)$", re.IGNORECASE)
+COOKIE_ROW_RE = re.compile(
+    r"^[^\s#]*\.(?:youtube|google)\.com\t(?:TRUE|FALSE)\t/\S*\t(?:TRUE|FALSE)\t\d*\t([^\t\r\n]+)\t([^\t\r\n]+)",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 files = subprocess.run(
     ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
     capture_output=True, text=True, check=False
 ).stdout.splitlines()
 
-leaked = []
+leaked_keys = []
+leaked_cookies = []
 for path in files:
+    if COOKIE_NAME_RE.search(path):
+        leaked_cookies.append(path)
+        continue
     blob = subprocess.run(
         ["git", "show", f":{path}"],
         capture_output=True, text=True, errors="ignore", check=False
@@ -458,16 +492,28 @@ for path in files:
     for match in KEY_RE.findall(blob):
         upper = match.upper()
         if not any(tok in upper for tok in PLACEHOLDERS):
-            leaked.append(path)
+            leaked_keys.append(path)
+            break
+    for _name, value in COOKIE_ROW_RE.findall(blob):
+        upper_val = value.upper()
+        if not any(tok in upper_val for tok in PLACEHOLDERS):
+            leaked_cookies.append(path)
             break
 
-if leaked:
+if leaked_keys:
     print("ERROR: Commit blocked by whis-tube secret guard.", file=sys.stderr)
-    print("Real Groq API key(s) detected in staged file(s): " + ", ".join(leaked), file=sys.stderr)
+    print("Real Groq API key(s) detected in staged file(s): " + ", ".join(leaked_keys), file=sys.stderr)
     print("Keep real keys in local keys.json (skip-worktree) or ~/.config/groq/keys.json.", file=sys.stderr)
     sys.exit(1)
+
+if leaked_cookies:
+    print("ERROR: Commit blocked by whis-tube secret guard.", file=sys.stderr)
+    print("Cookie file or Netscape session cookies detected in staged file(s): " + ", ".join(leaked_cookies), file=sys.stderr)
+    print("Keep YouTube cookies outside the repo via `python3 bootstrap.py --import-cookies`.", file=sys.stderr)
+    sys.exit(1)
+PYEOF
 """
-        pre_commit.write_text(hook_script, encoding="utf-8")
+        pre_commit.write_text(hook_script, encoding="utf-8", newline="\n")
         if os.name != "nt":
             os.chmod(pre_commit, 0o700)
 
@@ -506,8 +552,12 @@ def register_mcp_configs(venv_python: pathlib.Path, quiet: bool = False) -> List
         "args": ["-m", "whis_tube.server"],
     }
     tmp_cfg = mcp_cfg_path.with_suffix(".json.tmp")
-    tmp_cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_cfg, mcp_cfg_path)
+    try:
+        tmp_cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_cfg, mcp_cfg_path)
+    except Exception:
+        tmp_cfg.unlink(missing_ok=True)
+        raise
     updated.append(str(mcp_cfg_path))
 
     # 2. Antigravity plugin folder (~/.gemini/config/plugins/whis-tube)
@@ -591,10 +641,52 @@ def run_doctor(print_report: bool = True, as_json: bool = False) -> int:
     venv_py = _venv_python()
     venv_ok = _venv_ready(venv_py)
     yt_ok = False
+    yt_ejs_ok = False
     if venv_ok:
         yt_probe = subprocess.run([str(venv_py), "-m", "yt_dlp", "--version"], capture_output=True, text=True, check=False)
         yt_ok = yt_probe.returncode == 0
+        ejs_probe = subprocess.run(
+            [str(venv_py), "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('yt_dlp_ejs') else 1)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        yt_ejs_ok = ejs_probe.returncode == 0
     key_count, key_sources = _inspect_key_sources()
+    cstatus = _inspect_cookies_status()
+    js_rt = cstatus["js_runtime"]
+    cookies_configured = bool(cstatus["configured"])
+    cookies_downloads = cstatus["candidate_downloads"]
+
+    next_steps: List[str] = []
+    if key_count == 0:
+        next_steps.append(
+            f"Open {REPO_ROOT / 'keys.json'} and paste your Groq API key(s) from https://console.groq.com/keys."
+        )
+    if not cookies_configured:
+        if cookies_downloads:
+            next_steps.append(
+                f"Exported cookie file found in Downloads ({cookies_downloads[0]}). "
+                "Import safely with: python3 bootstrap.py --import-cookies"
+            )
+        else:
+            next_steps.append(
+                "Recommended to avoid YouTube bot-checks: run `python3 bootstrap.py --cookies-guide` "
+                "and guide the user to export cookies.txt (or set YTDLP_COOKIES_FROM_BROWSER=firefox)."
+            )
+    elif cstatus["mode"] == "file" and (not cstatus["valid_format"] or not cstatus["has_youtube_domain"]):
+        next_steps.append(
+            f"Cookies file at {cstatus['path']} looks invalid or missing YouTube domains. "
+            "Re-export via `python3 bootstrap.py --cookies-guide`."
+        )
+    if not js_rt:
+        next_steps.append(
+            "Install Node.js or Deno so yt-dlp can solve YouTube JS challenges for all formats."
+        )
+    if yt_ok and not yt_ejs_ok:
+        next_steps.append(
+            "Install yt-dlp[default] (yt-dlp-ejs) for full YouTube challenge solving: uv sync"
+        )
 
     all_deps_ok = bool(uv_p and ff_p and fp_p and venv_ok and yt_ok)
     if as_json:
@@ -607,9 +699,21 @@ def run_doctor(print_report: bool = True, as_json: bool = False) -> int:
             "ffprobe": str(fp_p) if fp_p else None,
             "venv_python": str(venv_py) if venv_ok else None,
             "yt_dlp": yt_ok,
+            "yt_dlp_ejs": yt_ejs_ok,
+            "js_runtime": js_rt,
+            "js_runtime_source": cstatus["js_runtime_source"],
             "local_keys_exists": (REPO_ROOT / "keys.json").exists(),
             "key_count": key_count,
             "key_sources": key_sources,
+            "cookies_configured": cookies_configured,
+            "cookies_mode": cstatus["mode"],
+            "cookies_path": cstatus["path"],
+            "cookies_browser": cstatus["browser"],
+            "cookies_valid_format": cstatus["valid_format"],
+            "cookies_has_youtube_domain": cstatus["has_youtube_domain"],
+            "cookies_default_target": cstatus["default_target"],
+            "cookies_downloads_found": cookies_downloads,
+            "next_steps": next_steps,
         }
         print(json.dumps(payload, indent=2))
     elif print_report:
@@ -620,11 +724,25 @@ def run_doctor(print_report: bool = True, as_json: bool = False) -> int:
         print(f"ffprobe   : {fp_p or 'MISSING'}")
         print(f".venv     : {venv_py if venv_ok else 'NOT READY'}")
         print(f"yt-dlp    : {'OK (python -m yt_dlp)' if yt_ok else 'MISSING'}")
+        print(f"yt-dlp-ejs: {'OK' if yt_ejs_ok else 'MISSING (recommended: uv sync)'}")
+        js_src = cstatus["js_runtime_source"]
+        js_line = f"{js_rt} ({js_src})" if js_rt else "MISSING (install Node.js or Deno)"
+        print(f"JS runtime: {js_line}")
         print(f"Local keys: {REPO_ROOT / 'keys.json'} (exists={(REPO_ROOT / 'keys.json').exists()})")
         if key_count:
             print(f"Groq keys : {key_count} active key(s) from {', '.join(key_sources)}")
         else:
             print(f"Groq keys : 0 active keys -> open {REPO_ROOT / 'keys.json'} and paste your gsk_... key(s)")
+        if cookies_configured:
+            if cstatus["mode"] == "browser":
+                print(f"YT cookies: OK (browser: {cstatus['browser']})")
+            else:
+                yt_flag = "valid" if (cstatus["valid_format"] and cstatus["has_youtube_domain"]) else "CHECK FORMAT"
+                print(f"YT cookies: {yt_flag} ({cstatus['source']}: {cstatus['path']}, {cstatus['size_bytes']} bytes)")
+        elif cookies_downloads:
+            print(f"YT cookies: NOT CONFIGURED -> found {cookies_downloads[0]} in Downloads! Run: python3 bootstrap.py --import-cookies")
+        else:
+            print("YT cookies: NOT CONFIGURED (optional) -> run: python3 bootstrap.py --cookies-guide")
     return 0 if all_deps_ok else 1
 
 
@@ -644,7 +762,31 @@ def main() -> None:
     parser.add_argument("--doctor", action="store_true", help="Inspect installation and Groq key readiness.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output for --doctor.")
     parser.add_argument("--no-register", action="store_true", help="Skip Antigravity ~/.gemini/config registration.")
+    parser.add_argument("--cookies-guide", action="store_true", help="Show step-by-step YouTube cookies export instructions.")
+    parser.add_argument(
+        "--import-cookies",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Validate and import an exported Netscape cookies.txt file (auto-scans Downloads if PATH omitted).",
+    )
+    parser.add_argument("--copy-cookies", action="store_true", help="Copy instead of moving when using --import-cookies.")
     args = parser.parse_args()
+
+    if args.cookies_guide:
+        print(_format_cookies_guide())
+        sys.exit(0)
+
+    if args.import_cookies is not None:
+        try:
+            res = _import_cookies_file(source_path=args.import_cookies, move=not args.copy_cookies)
+            verb = "Moved" if res["moved"] else "Copied"
+            print(f"OK: {verb} YouTube cookies to {res['target_path']} ({res['size_bytes']} bytes).")
+            sys.exit(0)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     if args.doctor:
         sys.exit(run_doctor(print_report=True, as_json=args.as_json))
@@ -661,7 +803,17 @@ def main() -> None:
     ensure_all(quiet=False, register=not args.no_register)
     code = run_doctor(print_report=True)
     if code == 0:
-        print("\nSetup complete! Paste your Groq API key(s) in keys.json (if not already configured) and you're ready.")
+        print("\nSetup complete! Paste your Groq API key(s) in keys.json (if not already configured).")
+        cstatus = _inspect_cookies_status()
+        if not cstatus["configured"]:
+            print("\nYouTube Cookies Setup (Recommended to avoid YouTube bot-checks):")
+            if cstatus["candidate_downloads"]:
+                print(f"  Exported file detected: {cstatus['candidate_downloads'][0]}")
+                print("  Run: python3 bootstrap.py --import-cookies")
+            else:
+                print("  Run: python3 bootstrap.py --cookies-guide")
+                print("  (Export Netscape cookies.txt from Incognito https://www.youtube.com/robots.txt,")
+                print("   then run: python3 bootstrap.py --import-cookies — never paste cookies into chat!)")
     sys.exit(code)
 
 

@@ -1,7 +1,7 @@
 ---
 name: youtube-whisper
 description: "Verbatim YouTube transcription (Whisper Large V3), 1080p keyframe intelligence, deterministic compliance auditing, and autonomous channel research SOP."
-version: 1.7.0
+version: 1.8.0
 author: chocowarsky
 license: MIT
 metadata:
@@ -52,10 +52,11 @@ Every tool is available both over MCP (`youtube-whisper`) and directly via `./.v
 | MCP Tool | Direct CLI Flag | Function | Key Arguments |
 | :--- | :--- | :--- | :--- |
 | `get_video_info` | `--info URL` | Fast metadata + deterministic routing (`channel_slug`, `@handle`, `asset_type`, `sanitized_title`, long-run hint) | `url` |
-| `check_groq_quota` | `--check-quota` | Real-time key pool health, cooldown timers, and binary readiness (`ffmpeg`, `ffprobe`, `yt-dlp`) | - |
+| `check_groq_quota` | `--check-quota` | Real-time key pool health, cooldown timers, JS runtime, YouTube cookies & binary readiness (`ffmpeg`, `ffprobe`, `yt-dlp`) | - |
+| `setup_youtube_cookies` | `--cookies-status` / `--cookies-guide` / `--import-cookies` | Inspect YouTube cookie readiness, print OS-aware export guide, or safely validate/move Netscape `cookies.txt` (never exposes values) | `action` (`"status"`/`"guide"`/`"import"`), `source_path`, `move` |
 | `scaffold_channel_workspace` | `--scaffold` | Deterministically creates `youtube-research/<slug>/` tree & updates CRLF (`\r\n`) master catalogs | `workspace_root`, `channel_name`, `channel_url`, `video_id`, `title`, `duration`, `asset_type`, `status` |
 | `transcribe_youtube` | `--transcribe URL` | Verbatim Groq Whisper Large V3 transcription with silence chunking (`<25MB`), bilingual presets, prompt-echo detection & PID lock | `url`, `output_path`, `language`, `glossary`, `preset` |
-| `extract_keyframe` | `--keyframe URL TS` | Ultra-fast native `1080p` (default) frame extraction via HLS seek returning relative `frames/` embed snippet | `url`, `timestamp`, `output_path`, `resolution` (default `1080`) |
+| `extract_keyframe` | `--keyframe URL TS` | Ultra-fast native `1080p` (default) frame extraction via HLS `m3u8` or DASH `sidx` byte-range seek returning relative `frames/` embed snippet | `url`, `timestamp`, `output_path`, `resolution` (default `1080`) |
 | `audit_research_report` | `--audit-report PATH` | Hard PASS/FAIL gate verifying depth, 5 sections, timestamp span, zero `$`/LaTeX, 1:1 `1920x1080` frames, transcript parity & CRLF catalogs | `report_path`, `transcript_path`, `catalog_path`, `min_frames`, `min_words` |
 | `list_channel_videos` | `--list-channel URL` | Chronological video/livestream catalog (excluding Shorts `<60s`) from oldest to newest | `channel_url`, `limit`, `sort_order` |
 
@@ -77,11 +78,15 @@ Every tool is available both over MCP (`youtube-whisper`) and directly via `./.v
 
 Execute these exact steps in order whenever ingesting a video or livestream URL:
 
-### Step 0 — Pre-Flight Metadata & Quota Check
+### Step 0 — Pre-Flight Metadata, Quota, JS Runtime & YouTube Cookies Check
 1. Call `get_video_info(url)` and `check_groq_quota()`.
-2. Read the exact returned fields — **never guess them**:
+2. Confirm at least 1 active Groq key, `ffmpeg=OK, ffprobe=OK, yt-dlp=OK`, and inspect **JS Runtime** + **YouTube Cookies** readiness.
+3. **If YouTube Cookies are missing during first-time setup or `get_video_info` fails with *"Sign in to confirm you're not a bot"*:**
+   - Run `setup_youtube_cookies(action="status")` (or `python3 bootstrap.py --doctor --json`).
+   - If an exported `*cookie*.txt` is already detected in `~/Downloads`, import it safely via `setup_youtube_cookies(action="import")` (or `python3 bootstrap.py --import-cookies`).
+   - Otherwise, show the user `setup_youtube_cookies(action="guide")` (or `python3 bootstrap.py --cookies-guide`) and ask them to export their own Netscape `cookies.txt` from Incognito `https://www.youtube.com/robots.txt` (or set `YTDLP_COOKIES_FROM_BROWSER=firefox`). **Never** read, print, or ask users to paste cookie contents into chat.
+4. Once `get_video_info(url)` succeeds, read the exact returned fields — **never guess them**:
    - `Video ID`, `Title`, `Sanitized Title`, `Channel`, `Channel Handle / URL`, `Suggested Channel Slug`, `Asset Type` (`videos` or `livestreams`), `Duration`, and `Long-Run Hint`.
-3. Confirm at least 1 active Groq key and `ffmpeg=OK, ffprobe=OK, yt-dlp=OK`.
 
 ### Step 1 — Deterministic Workspace Provisioning & Catalog Seeding (CRLF Enforced)
 1. Call `scaffold_channel_workspace` (or `./.venv/bin/whis-tube --scaffold`) with:

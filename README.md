@@ -19,19 +19,20 @@
 ## ✨ Key Features
 
 - **Zero-Sudo 1-Command Setup (`bootstrap.py`):** Uses only Python's standard library to download standalone static `uv`, `ffmpeg`, and `ffprobe` (with `libsoxr` & HLS support) into `./.bin/`, create `./.venv/` with `yt-dlp` and `mcp`, and register Antigravity MCP/plugin configs—no `sudo`, `apt`, or `brew` required.
-- **Drop-In Project Key Vault (`./keys.json`):** Open `keys.json` right inside the cloned folder, paste your Groq API key(s), and save. Changes hot-reload automatically without restarting, and keys are shielded via `chmod 600`, `git --skip-worktree`, and a `.git/hooks/pre-commit` secret guard so keys are never leaked to GitHub.
+- **Drop-In Project Key Vault (`./keys.json`):** Open `keys.json` right inside the cloned folder, paste your Groq API key(s), and save. Changes hot-reload automatically without restarting, and both API keys and exported cookie files are shielded via `chmod 600`, `git --skip-worktree`, `.gitignore`, and a `.git/hooks/pre-commit` secret guard so credentials are never leaked to GitHub.
+- **Guided YouTube Cookies & JS Runtime Onboarding (`setup_youtube_cookies`):** Automatically detects `deno`/`node`/`bun` (`--js-runtimes`), bundles `yt-dlp[default]` (`yt-dlp-ejs`), inspects cookie readiness, spots exported `*cookie*.txt` files in `~/Downloads`, prints OS-aware export instructions (`--cookies-guide`), and validates/moves cookies into a safe outside-repo path (`--import-cookies`) without ever reading cookie values into chat.
 - **True Verbatim Audio Ground-Truth (No Auto-Captions):** Fetches the original audio track (actively rejecting AI auto-dubbing), decodes once to FLAC 16 kHz mono using the SoX resampler and speech-clarity filter (`highpass`, `dynaudnorm`), and transcribes every spoken word with timestamp accuracy.
 - **Universal Domain Presets & Hot-Reloaded Custom Lexicon (`lexicon.json`):** Neutral bilingual default for general content (zero forced finance bias), auto-detection across 6 built-in presets (`tech`, `finance`, `crypto`, `medical`, `gaming`, `business`), explicit override via `preset` / `--preset` (`auto`, `none`, or custom preset names), automated ticker/brand extraction, and drop-in customization via `lexicon.json` (copy `lexicon.example.json` → `lexicon.json` in project root or `~/.config/whis-tube/lexicon.json`).
 - **Smart Silence-Detected Chunking (<25MB):** Automatically detects pauses and silence intervals to slice long audio (1–3+ hours) into ~10-minute segments. Requests strictly remain under Groq's 25 MB payload limit.
 - **Multi-Key Pool & 429 Failover:** Rotates across multiple Groq API keys seamlessly. When an HTTP 429 rate limit is encountered, the server reads the `retry-after` header, flags the key for cooldown, and transparently dispatches remaining chunks to another available key without failing the task.
-- **Rapid Visual Keyframe Extraction (Native 1080p HLS Range-Seek):** Extracts crisp native 1080p (default) or 720p frames in 4–7 seconds on exact timestamps without downloading full video files, returning SOP-ready relative `frames/<video_id>_<HHMMSS>.jpg` embed snippets.
+- **Rapid Visual Keyframe Extraction (Native 1080p HLS & DASH `sidx` Range-Seek):** Extracts crisp native 1080p (default) or 720p frames in seconds on exact timestamps without downloading full video files—supporting both HLS `m3u8` range-seek and ISO BMFF `sidx` byte-range seek for `mp4_dash`-only VODs—returning SOP-ready relative `frames/<video_id>_<HHMMSS>.jpg` embed snippets.
 - **Deterministic Workspace Scaffolder & Compliance Auditor (`audit.py`):** Exposes `scaffold_channel_workspace` (strict CRLF `\r\n` master catalogs & directory layout) and `audit_research_report` (machine-verified depth floors, chronological coverage, zero `$`/LaTeX, 1:1 `1920x1080` frame parity, and transcript completeness) so even lightweight models (`Hydrogen`, `Flash`) deliver frontier-grade quality on multi-hour runs.
 - **Timeout-Safe Long-Run Execution & Prompt-Echo Filtering:** Includes PID-aware per-video locking, chunk checkpoint resume, and punctuation-insensitive repetition/prompt-echo detection so multi-hour livestreams transcribe cleanly without duplicate quota burn or silence hallucinations.
 - **Universal Agent Discovery & Direct CLI Fallback:** Ships with `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `SKILL.md` so any agent harness immediately knows how to set up and run every tool—either over MCP or directly via `./.venv/bin/whis-tube`.
 
 ---
 
-## ⚡ 2-Step Quickstart (Zero-Sudo)
+## ⚡ 3-Step Quickstart (Zero-Sudo)
 
 ### Step 1: Clone & Auto-Bootstrap (No `sudo`, No Prompts)
 
@@ -41,7 +42,7 @@ cd whis-tube
 python3 bootstrap.py
 ```
 
-This automatically installs standalone `uv`, `ffmpeg`, `ffprobe`, `.venv` (`yt-dlp`, `mcp`, `requests`, `python-dotenv`, `pydantic`), configures Antigravity (`~/.gemini/config`), and verifies readiness.
+This automatically installs standalone `uv`, `ffmpeg`, `ffprobe`, `.venv` (`yt-dlp[default]`, `yt-dlp-ejs`, `mcp`, `requests`, `python-dotenv`, `pydantic`), configures Antigravity (`~/.gemini/config`), and verifies readiness including JS runtime & YouTube cookies.
 
 ### Step 2: Add Your Groq API Key(s)
 
@@ -56,11 +57,24 @@ Open **`keys.json`** right in the `whis-tube` folder, paste one or more free Gro
 }
 ```
 
+### Step 3: Connect YouTube Cookies (Recommended to Prevent Bot-Checks)
+
+If YouTube asks *"Sign in to confirm you're not a bot"* (common on VPN/cloud/flagged IPs), connect your own exported Netscape `cookies.txt` safely:
+
+```bash
+python3 bootstrap.py --cookies-guide     # OS-aware 4-step Incognito robots.txt export guide
+python3 bootstrap.py --import-cookies    # Auto-detects ~/Downloads/*cookie*.txt, validates & moves safely
+```
+
+> **Alternative (Firefox only):** Set `YTDLP_COOKIES_FROM_BROWSER=firefox` in `.env`. Never paste cookie contents into chat or commit `cookies.txt` to git.
+
 Check readiness anytime:
 
 ```bash
 python3 bootstrap.py --doctor
+python3 bootstrap.py --doctor --json
 ./.venv/bin/whis-tube --check-quota
+./.venv/bin/whis-tube --cookies-status
 ```
 
 > **Key Discovery Priority:** `./keys.json` (project root) → `./keys.local.json` → `<workspace>/keys.json` → `GROQ_KEYS_PATH` → `GROQ_API_KEY` (`.env` or env var) → `~/.config/groq/keys.json`. Placeholder templates are automatically ignored so they never shadow real keys.
@@ -99,6 +113,9 @@ If pointing from an external workspace config, pass the full path to `bootstrap.
 
 ```bash
 ./.venv/bin/whis-tube --check-quota
+./.venv/bin/whis-tube --cookies-status
+./.venv/bin/whis-tube --cookies-guide
+./.venv/bin/whis-tube --import-cookies
 ./.venv/bin/whis-tube --info "https://www.youtube.com/watch?v=VIDEO_ID"
 ./.venv/bin/whis-tube --list-channel "https://www.youtube.com/@handle/videos" --limit 30 --sort oldest_first
 ./.venv/bin/whis-tube --scaffold --workspace-root youtube-research --channel-name "Channel Name" --channel-url "https://www.youtube.com/@handle" --video-id VIDEO_ID --title "Video Title" --duration 3600 --asset-type livestreams
@@ -123,8 +140,9 @@ Copy `lexicon.example.json` to `./lexicon.json` (project root) or `~/.config/whi
 
 | Tool Name | Description | Arguments |
 | :--- | :--- | :--- |
+| `setup_youtube_cookies` | Checks YouTube cookies & JS runtime readiness, prints OS-aware export instructions, or safely validates/imports an exported Netscape `cookies.txt` (never exposes cookie contents). | `action` (`"status"`/`"guide"`/`"import"`), `source_path` (str, optional), `move` (bool, default `true`) |
 | `transcribe_youtube` | Downloads original audio, chunks at silence (<25MB), and transcribes verbatim into timestamped `.md` and structured `_raw.json` with universal code-switching, prompt-echo flagging & PID lock. | `url` (str), `output_path` (str, optional), `language` (str, optional), `glossary` (str, optional), `preset` (str, default `"auto"`) |
-| `extract_keyframe` | Extracts native Full HD (`1080p` default) or `720p` frames at exact timestamps (`HH:MM:SS`) in 4–7 seconds via HLS seek and returns relative `frames/` embed snippets. | `url` (str), `timestamp` (str), `output_path` (str, optional), `resolution` (int, default `1080`) |
+| `extract_keyframe` | Extracts native Full HD (`1080p` default) or `720p` frames at exact timestamps (`HH:MM:SS`) via HLS `m3u8` or DASH `sidx` byte-range seek and returns relative `frames/` embed snippets. | `url` (str), `timestamp` (str), `output_path` (str, optional), `resolution` (int, default `1080`) |
 | `get_video_info` | Retrieves video metadata plus deterministic channel slug, `@handle`, asset type (`videos`/`livestreams`), sanitized title, recommended paths, and long-run timeout hint. | `url` (str) |
 | `scaffold_channel_workspace` | Creates/updates standardized `youtube-research/<slug>/` folders and strict Windows CRLF (`\r\n`) master catalogs with accurate Done/Pending counters. | `workspace_root`, `channel_name`, `channel_url`, `channel_slug`, `video_id`, `title`, `duration`, `asset_type`, `status` |
 | `audit_research_report` | Deterministic PASS/FAIL quality gate checking 5 required sections, proportional depth & timestamp span, zero `$`/LaTeX, zero foreign paths, 1:1 `1920x1080` frames, transcript parity & CRLF catalogs. | `report_path`, `transcript_path`, `catalog_path`, `min_frames`, `min_words`, `require_1080p` |
