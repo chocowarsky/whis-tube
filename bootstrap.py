@@ -42,13 +42,17 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from whis_tube.cookies import (  # noqa: E402
+    SafePublicRedirectHandler as _SharedSafePublicRedirectHandler,
     format_youtube_cookies_guide as _shared_format_cookies_guide,
     import_cookies_file as _shared_import_cookies_file,
     inspect_youtube_cookies as _shared_inspect_cookies,
     is_working_binary as _shared_is_working_binary,
+    validate_public_http_url as _shared_validate_public_http_url,
 )
 
 PLACEHOLDER_TOKENS = ("PASTE", "YOUR", "EXAMPLE", "PLACEHOLDER", "HERE", "XXXX", "REDACT", "<", ">")
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_EXTRACT_BYTES = 1024 * 1024 * 1024
 
 
 def _exe_name(base: str) -> str:
@@ -121,15 +125,26 @@ def _sync_local_bin_symlink(binary_path: pathlib.Path, name: str) -> None:
 
 
 def _download_file(url: str, dest: pathlib.Path, quiet: bool = False) -> None:
-    _log(f"Downloading {url} ...", quiet=quiet)
+    safe_url = _shared_validate_public_http_url(url, https_only=True)
+    _log(f"Downloading {safe_url} ...", quiet=quiet)
     req = urllib.request.Request(
-        url,
+        safe_url,
         headers={"User-Agent": "whis-tube-bootstrap/1.2 (+https://github.com/chocowarsky/whis-tube)"},
     )
     tmp = dest.with_suffix(dest.suffix + ".part")
+    opener = urllib.request.build_opener(_SharedSafePublicRedirectHandler(https_only=True))
+    chunk_size = 1024 * 256
+    total_bytes = 0
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out, length=1024 * 256)
+        with opener.open(req, timeout=180) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_ARCHIVE_BYTES:
+                    raise RuntimeError(f"Download exceeded {MAX_ARCHIVE_BYTES} byte limit: {safe_url}")
+                out.write(chunk)
         os.replace(tmp, dest)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -138,6 +153,7 @@ def _download_file(url: str, dest: pathlib.Path, quiet: bool = False) -> None:
 
 def _safe_extract_tar(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
     dest_resolved = dest_dir.resolve()
+    total_size = 0
     with tarfile.open(archive, "r:*") as tf:
         safe_members = []
         for member in tf.getmembers():
@@ -146,6 +162,9 @@ def _safe_extract_tar(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
             target = (dest_dir / member.name).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise RuntimeError(f"Unsafe tar member path detected: {member.name}")
+            total_size += max(0, member.size)
+            if total_size > MAX_EXTRACT_BYTES:
+                raise RuntimeError(f"Tar archive exceeded {MAX_EXTRACT_BYTES} byte extraction limit.")
             safe_members.append(member)
         if sys.version_info >= (3, 12):
             tf.extractall(dest_dir, members=safe_members, filter="data")
@@ -155,6 +174,7 @@ def _safe_extract_tar(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
 
 def _safe_extract_zip(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
     dest_resolved = dest_dir.resolve()
+    total_size = 0
     with zipfile.ZipFile(archive, "r") as zf:
         safe_infos = []
         for info in zf.infolist():
@@ -164,6 +184,9 @@ def _safe_extract_zip(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
             target = (dest_dir / info.filename).resolve()
             if target != dest_resolved and dest_resolved not in target.parents:
                 raise RuntimeError(f"Unsafe zip member path detected: {info.filename}")
+            total_size += max(0, info.file_size)
+            if total_size > MAX_EXTRACT_BYTES:
+                raise RuntimeError(f"Zip archive exceeded {MAX_EXTRACT_BYTES} byte extraction limit.")
             safe_infos.append(info)
         zf.extractall(dest_dir, members=safe_infos)
 

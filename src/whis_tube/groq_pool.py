@@ -298,11 +298,19 @@ class KeyPool:
                     }
             tmp = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
             try:
-                tmp.write_text(json.dumps(st, indent=1), encoding="utf-8")
+                fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(st, indent=1))
                 os.replace(tmp, self.state_path)
             except OSError as err:
                 tmp.unlink(missing_ok=True)
                 logger.debug(f"Failed to save key state: {err}")
+
+    def mark_dead(self, idx: int) -> None:
+        """Thread-safely mark a key as rejected/dead and clear any active cooldown."""
+        with self._lock:
+            self.dead.add(idx)
+            self.cool.pop(idx, None)
 
     def live(self) -> int:
         with self._lock:
@@ -389,14 +397,13 @@ def groq_call(
                     return r.json()
                 except Exception as e:
                     err = f"invalid JSON from Groq (HTTP 200): {e}"
-                    logger.warning(f"Key#{ki} returned HTTP 200 with invalid JSON: {r.text[:200]}")
+                    logger.warning(f"Key#{ki} returned HTTP 200 with invalid JSON: {redact(r.text)[:200]}")
             else:
                 body = redact(r.text)
                 logger.warning(f"Key#{ki} HTTP {r.status_code}: {body[:400]}")
 
                 if r.status_code in (401, 403):
-                    pool.dead.add(ki)
-                    pool.cool.pop(ki, None)
+                    pool.mark_dead(ki)
                     logger.error(f"Key#{ki} rejected (invalid/unauthorized); removed from pool ({pool.live()} left)")
                     continue
 

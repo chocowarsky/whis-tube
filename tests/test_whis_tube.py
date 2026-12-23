@@ -18,7 +18,13 @@ import unittest
 import zipfile
 from unittest import mock
 
-from whis_tube.audio import _acquire_video_lock, _is_pid_alive, _load_fresh_completed_result, _resolve_confined_path
+from whis_tube.audio import (
+    _acquire_video_lock,
+    _is_pid_alive,
+    _load_fresh_completed_result,
+    _resolve_confined_path,
+    download_audio,
+)
 from whis_tube.audit import (
     _check_frames,
     _detect_duration_seconds,
@@ -43,9 +49,11 @@ from whis_tube.runtime import (
     validate_netscape_cookies_file,
     validate_public_http_url,
 )
+from whis_tube.groq_pool import KeyPool
 from whis_tube.utils import (
     classify_asset_type,
     format_catalog_duration,
+    list_channel_videos,
     parse_ts,
     sanitize_filename,
     slugify_channel,
@@ -642,6 +650,201 @@ class TestSecurityHardeningAndBugFixes(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--import-cookies", proc.stdout)
+
+    def test_ssrf_cgnat_6to4_teredo_and_https_only(self) -> None:
+        for blocked in (
+            "http://100.64.0.1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[2002:7f00:0001::]/",
+            "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
+        ):
+            with self.assertRaises(ValueError):
+                validate_public_http_url(blocked)
+
+        with self.assertRaises(ValueError):
+            validate_public_http_url("http://8.8.8.8/", https_only=True)
+        self.assertEqual(validate_public_http_url("https://8.8.8.8/", https_only=True), "https://8.8.8.8/")
+
+    def test_cookie_domain_spoofing_and_header_only_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp)
+            for idx, content in enumerate(
+                (
+                    "# Netscape HTTP Cookie File\n",
+                    "# Netscape HTTP Cookie File\nevil-youtube.com\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tFAKE\n",
+                    "# Netscape HTTP Cookie File\nyoutube.com.attacker.org\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tFAKE\n",
+                )
+            ):
+                p = tpath / f"spoof_{idx}.txt"
+                p.write_text(content, encoding="utf-8")
+                ok, has_yt, _ = validate_netscape_cookies_file(p)
+                if idx == 0:
+                    self.assertFalse(ok)
+                    self.assertFalse(has_yt)
+                else:
+                    self.assertTrue(ok)
+                    self.assertFalse(has_yt)
+
+            good = tpath / "good.txt"
+            good.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tFAKE\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_netscape_cookies_file(good)[:2], (True, True))
+
+    def test_list_channel_videos_non_positive_limit(self) -> None:
+        with mock.patch("whis_tube.utils.run_command") as run_mock:
+            self.assertEqual(list_channel_videos("https://www.youtube.com/@test", limit=0), [])
+            self.assertEqual(list_channel_videos("https://www.youtube.com/@test", limit=-5), [])
+            run_mock.assert_not_called()
+
+    def test_scaffold_sanitizes_catalog_markdown_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            scaffold_channel_workspace(
+                workspace_root=str(root),
+                channel_name="Chan | Evil\n# H1",
+                channel_url="https://www.youtube.com/@test",
+                video_id="abc`123|x\ny",
+                title="Bad | Title\nInjected",
+                duration="120",
+                asset_type="videos",
+                status="⏳ In\nProgress | X",
+            )
+            cat_file = root / "chan-evil-h1" / "catalog_video.md"
+            raw = cat_file.read_bytes()
+            self.assertEqual(raw.replace(b"\r\n", b"").count(b"\n"), 0)
+            rows = _parse_catalog_rows(cat_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(rows), 1)
+            self.assertNotIn("`", rows[0]["video_id"])
+            self.assertNotIn("\n", rows[0]["title"])
+            self.assertNotIn("|", rows[0]["title"])
+            self.assertNotIn("\n", rows[0]["status"])
+
+    def test_keypool_mark_dead_clears_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = pathlib.Path(tmp) / "state.json"
+            pool = KeyPool(["gsk_" + "a" * 32, "gsk_" + "b" * 32], state_path=state_path)
+            pool.cooldown(0, 300, "RPM")
+            self.assertIn(0, pool.cool)
+            pool.mark_dead(0)
+            self.assertIn(0, pool.dead)
+            self.assertNotIn(0, pool.cool)
+            self.assertEqual(pool.live(), 1)
+
+    def test_bootstrap_https_download_and_extract_size_caps(self) -> None:
+        bootstrap_path = REPO_ROOT / "bootstrap.py"
+        if not bootstrap_path.is_file():
+            self.skipTest("bootstrap.py not present")
+        spec = importlib.util.spec_from_file_location("whis_tube_bootstrap_caps", bootstrap_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = pathlib.Path(tmp)
+            dest = tpath / "out"
+            dest.mkdir()
+            with self.assertRaises(ValueError):
+                mod._download_file("http://8.8.8.8/file.zip", tpath / "f.zip", quiet=True)
+            with self.assertRaises(ValueError):
+                mod._download_file("https://127.0.0.1/file.zip", tpath / "f.zip", quiet=True)
+
+            payload = b"A" * 128
+            big_tar = tpath / "big.tar"
+            with tarfile.open(big_tar, "w") as tf:
+                ti = tarfile.TarInfo("big.bin")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+
+            big_zip = tpath / "big.zip"
+            with zipfile.ZipFile(big_zip, "w") as zf:
+                zf.writestr("big.bin", payload)
+
+            with mock.patch.object(mod, "MAX_EXTRACT_BYTES", 64):
+                with self.assertRaises(RuntimeError):
+                    mod._safe_extract_tar(big_tar, dest)
+                with self.assertRaises(RuntimeError):
+                    mod._safe_extract_zip(big_zip, dest)
+
+    def test_visual_symlink_guard_and_remote_protocol_whitelist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = pathlib.Path(tmp) / "frame.jpg"
+            with (
+                mock.patch("whis_tube.visual.ensure_runtime_binaries"),
+                mock.patch("whis_tube.visual.get_ytdlp_base", return_value=["yt-dlp"]),
+                mock.patch("whis_tube.visual.validate_public_http_url", side_effect=lambda u: u),
+                mock.patch("whis_tube.visual.run_command") as run_mock,
+            ):
+                run_mock.side_effect = [
+                    subprocess.CompletedProcess(["yt-dlp"], 0, "https://cdn.example.com/live.m3u8\n", ""),
+                    subprocess.CompletedProcess(["yt-dlp"], 0, "abcdefghijk\n", ""),
+                ]
+                with mock.patch.object(pathlib.Path, "is_symlink", return_value=True):
+                    with self.assertRaises(ValueError):
+                        extract_keyframe("https://www.youtube.com/watch?v=abcdefghijk", "00:01:00", output_path=str(out_file))
+
+            # Verify -protocol_whitelist is passed to remote ffmpeg stream extraction
+            captured_cmds = []
+
+            def fake_run(cmd, check=True, timeout=None):
+                captured_cmds.append(cmd)
+                if cmd[0] == "yt-dlp" and "-g" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "https://cdn.example.com/live.m3u8\n", "")
+                if cmd[0] == "yt-dlp" and "--get-id" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "abcdefghijk\n", "")
+                if cmd[0] == "ffmpeg":
+                    out_file.write_bytes(b"jpg")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[0] == "ffprobe":
+                    return subprocess.CompletedProcess(cmd, 0, "1920x1080\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch("whis_tube.visual.ensure_runtime_binaries"),
+                mock.patch("whis_tube.visual.get_ytdlp_base", return_value=["yt-dlp"]),
+                mock.patch("whis_tube.visual.validate_public_http_url", side_effect=lambda u: u),
+                mock.patch("whis_tube.visual.run_command", side_effect=fake_run),
+            ):
+                extract_keyframe("https://www.youtube.com/watch?v=abcdefghijk", "00:01:00", output_path=str(out_file))
+
+            ffmpeg_cmds = [c for c in captured_cmds if c and c[0] == "ffmpeg"]
+            self.assertGreaterEqual(len(ffmpeg_cmds), 1)
+            self.assertIn("-protocol_whitelist", ffmpeg_cmds[0])
+            idx = ffmpeg_cmds[0].index("-protocol_whitelist")
+            self.assertEqual(ffmpeg_cmds[0][idx + 1], "https,http,tls,tcp,crypto")
+
+    def test_download_audio_rejects_malicious_format_id(self) -> None:
+        info = {
+            "id": "abcdefghijk",
+            "formats": [
+                {
+                    "format_id": "--exec=evil",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "protocol": "https",
+                    "abr": 160,
+                }
+            ],
+        }
+        seen_cmds = []
+
+        def fake_run(cmd, check=True, timeout=None):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch("whis_tube.audio.SCRATCH_DIR", pathlib.Path(tmp)),
+                mock.patch("whis_tube.audio.get_ytdlp_base", return_value=["yt-dlp"]),
+                mock.patch("whis_tube.audio.run_command", side_effect=fake_run),
+            ):
+                with self.assertRaises(RuntimeError):
+                    download_audio("https://www.youtube.com/watch?v=abcdefghijk", info)
+
+        self.assertTrue(all("--exec=evil" not in c for c in seen_cmds))
 
 
 if __name__ == "__main__":

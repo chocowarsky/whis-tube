@@ -297,6 +297,7 @@ DEFAULT_PHONETIC_RULES: List[Tuple[re.Pattern, str]] = [
 ]
 
 LEXICON_CONFIG_PATH = pathlib.Path.home() / ".config" / "whis-tube" / "lexicon.json"
+MAX_LEXICON_BYTES = 2 * 1024 * 1024
 
 
 def _discover_lexicon_paths() -> List[pathlib.Path]:
@@ -367,6 +368,9 @@ def _parse_lexicon_file(path: pathlib.Path) -> Dict[str, Any]:
     if not path.is_file():
         return {}
     try:
+        if path.stat().st_size > MAX_LEXICON_BYTES:
+            logger.warning(f"Skipping oversized custom lexicon {path} (> {MAX_LEXICON_BYTES} bytes).")
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         logger.warning(f"Failed to read custom lexicon from {path}: {exc}")

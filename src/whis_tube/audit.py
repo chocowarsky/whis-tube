@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import subprocess
+import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from .utils import (
@@ -107,6 +109,14 @@ def _find_missing_sections(lines: List[str]) -> List[str]:
     return missing
 
 
+def _sanitize_catalog_cell(value: str, strip_backticks: bool = False) -> str:
+    """Prevent Markdown table/line injection inside catalog cells."""
+    cleaned = str(value or "").replace("\r", " ").replace("\n", " ").replace("|", "/")
+    if strip_backticks:
+        cleaned = cleaned.replace("`", "")
+    return " ".join(cleaned.split())
+
+
 def _render_catalog(
     channel_name: str,
     tab_url: str,
@@ -115,7 +125,9 @@ def _render_catalog(
 ) -> str:
     """Render a standardized master catalog file with accurate header counters."""
     is_live = asset_type == "livestreams"
-    heading = f"# {'Livestream' if is_live else 'Video'} Catalog: {channel_name}"
+    safe_channel = _sanitize_catalog_cell(channel_name)
+    safe_tab_url = _sanitize_catalog_cell(tab_url)
+    heading = f"# {'Livestream' if is_live else 'Video'} Catalog: {safe_channel}"
     total_label = "Total Livestreams" if is_live else "Total Videos"
 
     total = len(rows)
@@ -126,7 +138,7 @@ def _render_catalog(
     lines = [
         heading,
         "",
-        f"- **Channel URL:** {tab_url}",
+        f"- **Channel URL:** {safe_tab_url}",
         f"- **{total_label}:** {total}",
         f"- **Transcription Status:** {done_count} Done, {pending_count} Pending{range_suffix}",
         f"- **Analysis Status:** {done_count} Done, {pending_count} Pending{range_suffix}",
@@ -135,9 +147,13 @@ def _render_catalog(
         "| :---: | :---: | :---: | :---: | :--- | :---: |",
     ]
     for r in rows:
-        clean_title = r["title"].replace("|", "/")
+        clean_vid = _sanitize_catalog_cell(r["video_id"], strip_backticks=True)
+        clean_dur = _sanitize_catalog_cell(r["duration"])
+        clean_status = _sanitize_catalog_cell(r["status"])
+        clean_title = _sanitize_catalog_cell(r["title"])
+        clean_link = _sanitize_catalog_cell(r["link"])
         lines.append(
-            f"| {r['num']} | `{r['video_id']}` | {r['duration']} | {r['status']} | {clean_title} | {r['link']} |"
+            f"| {r['num']} | `{clean_vid}` | {clean_dur} | {clean_status} | {clean_title} | {clean_link} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -161,26 +177,32 @@ def _upsert_catalog_row(
     if url_match and not tab_url:
         existing_tab_url = url_match.group(1).strip()
 
+    clean_vid = _sanitize_catalog_cell(video_id, strip_backticks=True)
+    clean_title = _sanitize_catalog_cell(title)
+    clean_duration = _sanitize_catalog_cell(duration)
+    clean_status = _sanitize_catalog_cell(status)
+
     row_num = 0
     for row in rows:
-        if row["video_id"] == video_id:
-            row["status"] = status
-            if title:
-                row["title"] = title
-            if duration:
-                row["duration"] = duration
+        if row["video_id"] == clean_vid:
+            row["status"] = clean_status
+            if clean_title:
+                row["title"] = clean_title
+            if clean_duration:
+                row["duration"] = clean_duration
             row_num = int(row["num"])
             break
 
     if row_num == 0:
         row_num = (max((int(r["num"]) for r in rows), default=0)) + 1
+        quoted_vid = urllib.parse.quote(clean_vid, safe="-_")
         rows.append({
             "num": str(row_num),
-            "video_id": video_id,
-            "duration": duration or "0m 00s",
-            "status": status,
-            "title": title or video_id,
-            "link": f"[Watch](https://www.youtube.com/watch?v={video_id})",
+            "video_id": clean_vid,
+            "duration": clean_duration or "0m 00s",
+            "status": clean_status,
+            "title": clean_title or clean_vid,
+            "link": f"[Watch](https://www.youtube.com/watch?v={quoted_vid})",
         })
 
     rendered = _render_catalog(channel_name, existing_tab_url, asset_type, rows)
@@ -280,21 +302,25 @@ def scaffold_channel_workspace(
 
 def _probe_image_dimensions(path: pathlib.Path) -> Optional[Tuple[int, int]]:
     """Return (width, height) of an image using ffprobe, or None on error."""
-    res = run_command(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ],
-        check=False,
-    )
+    try:
+        res = run_command(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if res.returncode != 0:
         return None
     parts = [p.strip() for p in (res.stdout or "").strip().split(",") if p.strip()]

@@ -117,22 +117,23 @@ def run_command(
 
 def ffprobe_duration(path: pathlib.Path) -> float:
     """Get accurate duration in seconds using ffprobe."""
-    p = run_command(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        check=False,
-    )
     try:
+        p = run_command(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            check=False,
+            timeout=30,
+        )
         return float(p.stdout.strip())
-    except ValueError:
+    except (ValueError, subprocess.TimeoutExpired):
         return 0.0
 
 
@@ -146,9 +147,11 @@ def list_channel_videos(
     Filters out YouTube Shorts (<60s) by default.
     Sorts chronologically (oldest_first) or newest_first.
     """
+    if limit <= 0:
+        return []
     safe_url = validate_http_url(channel_url)
     cmd = get_ytdlp_base() + ["--flat-playlist", "-J", "--", safe_url]
-    res = run_command(cmd, check=False)
+    res = run_command(cmd, check=False, timeout=120)
     if res.returncode != 0:
         raise RuntimeError(
             format_ytdlp_error(

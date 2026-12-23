@@ -51,12 +51,13 @@ from .utils import (
 )
 
 logger = logging.getLogger("whis-tube.audio")
+_SAFE_FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 
 def get_video_info(url: str) -> Dict[str, Any]:
     """Fetch video metadata via yt-dlp."""
     safe_url = validate_http_url(url)
-    res = run_command(get_ytdlp_base() + ["--dump-json", "--", safe_url], check=False)
+    res = run_command(get_ytdlp_base() + ["--dump-json", "--", safe_url], check=False, timeout=90)
     if res.returncode != 0:
         raise RuntimeError(
             format_ytdlp_error(
@@ -121,7 +122,11 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
     fmt = pick_audio_format(info)
     attempts: List[Tuple[str, List[str], bool]] = []
     if fmt:
-        attempts.append((str(fmt["format_id"]), [], False))
+        fmt_id = str(fmt.get("format_id") or "")
+        if _SAFE_FORMAT_ID_RE.match(fmt_id):
+            attempts.append((fmt_id, [], False))
+        else:
+            logger.warning(f"Skipping unsafe format_id from video metadata: {fmt_id!r}")
     attempts.append(("bestaudio", [], False))
     attempts.append(("ba/18/b", ["--extractor-args", "youtube:player_client=android"], True))
 
@@ -142,6 +147,7 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
             p = run_command(
                 get_ytdlp_base() + extra + ["-f", fsel, "-o", str(SCRATCH_DIR / f"yt_{vid}.{tag}.%(ext)s"), "--", safe_url],
                 check=False,
+                timeout=1800,
             )
             files = [
                 c for c in SCRATCH_DIR.glob(f"yt_{vid}.{tag}.*")
@@ -168,6 +174,7 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
                     str(path),
                 ],
                 check=False,
+                timeout=30,
             )
             if probe_res.returncode != 0 or not probe_res.stdout.strip():
                 logger.warning(f"ffprobe failed for {path.name}: {probe_res.stderr}")
@@ -252,7 +259,7 @@ def to_flac16k(src: pathlib.Path) -> pathlib.Path:
         "-compression_level",
         "8",
         str(out),
-    ], check=False)
+    ], check=False, timeout=600)
 
     if result.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         logger.warning("Clarity filter with SoX resampler failed; attempting basic aresample fallback...")
@@ -278,7 +285,7 @@ def to_flac16k(src: pathlib.Path) -> pathlib.Path:
             "-compression_level",
             "8",
             str(out),
-        ], check=False)
+        ], check=False, timeout=600)
 
     if result.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         out.unlink(missing_ok=True)
@@ -333,6 +340,7 @@ def detect_silences(flac: pathlib.Path, duration: Optional[float] = None) -> Dic
                 "-",
             ],
             check=False,
+            timeout=600,
         )
         out[db] = parse_silence_events(p.stderr, duration=duration)
     return out
@@ -384,7 +392,7 @@ def cut_chunk(flac: pathlib.Path, idx: int, start: float, end: float) -> pathlib
         "-compression_level",
         "8",
         str(out),
-    ])
+    ], timeout=300)
     if out.stat().st_size > MAX_UPLOAD_BYTES:
         out.unlink(missing_ok=True)
         raise RuntimeError(f"Chunk {out.name} exceeds upload cap; lower TARGET_CHUNK_S.")
@@ -664,17 +672,26 @@ def transcribe_video(
     if not output_path:
         out_dir = pathlib.Path("transcripts")
         out_dir.mkdir(parents=True, exist_ok=True)
+        if (out_dir / default_name).is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output path: {out_dir / default_name}")
         out_file = _resolve_confined_path(out_dir, default_name)
     else:
         target = pathlib.Path(output_path)
         if target.is_dir() or output_path.endswith(("/", "\\")):
             target.mkdir(parents=True, exist_ok=True)
+            if (target / default_name).is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {target / default_name}")
             out_file = _resolve_confined_path(target, default_name)
         else:
+            if target.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {target}")
             target.parent.mkdir(parents=True, exist_ok=True)
             out_file = _resolve_confined_path(target.parent, target.name)
 
-    raw_file = _resolve_confined_path(out_file.parent, out_file.stem + "_raw.json")
+    raw_candidate = out_file.with_name(out_file.stem + "_raw.json")
+    if raw_candidate.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink raw JSON path: {raw_candidate}")
+    raw_file = _resolve_confined_path(out_file.parent, raw_candidate.name)
     t0 = time.time()
     lock_path, waited_for_active = _acquire_video_lock(vid)
     try:

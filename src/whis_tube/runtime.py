@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .cookies import (
     MAX_COOKIES_BYTES,
+    SafePublicRedirectHandler,
     detect_js_runtime,
     find_exported_cookie_downloads,
     format_youtube_cookies_guide,
@@ -21,6 +22,7 @@ from .cookies import (
     inspect_youtube_cookies as _inspect_youtube_cookies,
     is_working_binary,
     is_youtube_auth_error,
+    safe_existing_file_size,
     sanitize_cli_option_value,
     validate_http_url,
     validate_netscape_cookies_file,
@@ -90,16 +92,16 @@ def get_ytdlp_base() -> List[str]:
         os.environ.get("YTDLP_COOKIES_FROM_BROWSER", ""),
         "YTDLP_COOKIES_FROM_BROWSER",
     )
-    if cookies_file:
+    if cookies_file and not any(ch in cookies_file for ch in ("\r", "\n", "\x00")):
         cf_path = pathlib.Path(cookies_file).expanduser()
-        if not cf_path.is_symlink() and cf_path.is_file() and cf_path.stat().st_size > 0:
-            cmd.extend(["--cookies", str(cf_path)])
+        if safe_existing_file_size(cf_path) > 0:
+            cmd.extend(["--cookies", str(cf_path.resolve())])
     elif cookies_browser:
         cmd.extend(["--cookies-from-browser", cookies_browser])
     else:
         for cand in (get_default_cookies_path(), REPO_ROOT / "cookies.txt"):
-            if not cand.is_symlink() and cand.is_file() and cand.stat().st_size > 0:
-                cmd.extend(["--cookies", str(cand)])
+            if safe_existing_file_size(cand) > 0:
+                cmd.extend(["--cookies", str(cand.resolve())])
                 break
 
     return cmd
@@ -149,6 +151,7 @@ __all__ = [
     "BIN_DIR",
     "MAX_COOKIES_BYTES",
     "REPO_ROOT",
+    "SafePublicRedirectHandler",
     "configure_runtime_path",
     "detect_js_runtime",
     "ensure_runtime_binaries",
@@ -161,6 +164,7 @@ __all__ = [
     "inspect_youtube_cookies",
     "is_binary_working",
     "is_youtube_auth_error",
+    "safe_existing_file_size",
     "validate_http_url",
     "validate_netscape_cookies_file",
     "validate_public_http_url",

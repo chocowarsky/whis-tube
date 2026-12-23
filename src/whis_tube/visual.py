@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Tuple
 
 from .config import SCRATCH_DIR
 from .runtime import (
+    SafePublicRedirectHandler,
     ensure_runtime_binaries,
     format_ytdlp_error,
     get_ytdlp_base,
@@ -25,14 +26,7 @@ from .utils import fmt_ts, parse_ts, run_command, sanitize_filename
 logger = logging.getLogger("whis-tube.visual")
 
 MAX_DASH_SEGMENT_BYTES = 25 * 1024 * 1024
-
-
-class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Re-validate every HTTP redirect target against public-IP SSRF rules."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        validate_public_http_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+_REMOTE_PROTOCOL_WHITELIST = "https,http,tls,tcp,crypto"
 
 
 def _parse_sidx_segments(head: bytes, sidx_pos: int, sidx_size: int) -> List[Tuple[float, float, int, int]]:
@@ -97,7 +91,7 @@ def _fetch_http_range(
             "User-Agent": "Mozilla/5.0",
         },
     )
-    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    opener = urllib.request.build_opener(SafePublicRedirectHandler())
     with opener.open(req, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -229,16 +223,16 @@ def extract_keyframe(
     )
     ytdlp_base = get_ytdlp_base()
     cmd_resolve = ytdlp_base + ["-f", format_selector, "-g", "--", safe_url]
-    res_url = run_command(cmd_resolve, check=False)
+    res_url = run_command(cmd_resolve, check=False, timeout=60)
     if (res_url.returncode != 0 or not res_url.stdout.strip()) and not is_youtube_auth_error(res_url.stderr or ""):
         # Fallback to general bestvideo selector
         cmd_resolve_fb = ytdlp_base + ["-f", "bestvideo/best", "-g", "--", safe_url]
-        res_url = run_command(cmd_resolve_fb, check=False)
+        res_url = run_command(cmd_resolve_fb, check=False, timeout=60)
 
     if (res_url.returncode != 0 or not res_url.stdout.strip()) and not is_youtube_auth_error(res_url.stderr or ""):
         # Fallback to general best format selector
         cmd_resolve_best = ytdlp_base + ["-g", "--", safe_url]
-        res_url = run_command(cmd_resolve_best, check=False)
+        res_url = run_command(cmd_resolve_best, check=False, timeout=60)
 
     lines = [line.strip() for line in (res_url.stdout or "").strip().splitlines() if line.strip()]
     stream_url = lines[0] if lines else ""
@@ -258,7 +252,7 @@ def extract_keyframe(
 
     # Extract video ID for clean naming
     cmd_id = ytdlp_base + ["--get-id", "--", safe_url]
-    res_id = run_command(cmd_id, check=False)
+    res_id = run_command(cmd_id, check=False, timeout=60)
     raw_id = res_id.stdout.strip() if res_id.returncode == 0 and res_id.stdout.strip() else "video"
     vid_id = sanitize_filename(raw_id)
 
@@ -277,6 +271,10 @@ def extract_keyframe(
             target.parent.mkdir(parents=True, exist_ok=True)
             target_file = target
 
+    if target_file.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink path: {target_file}")
+    target_abs = str(target_file.resolve())
+
     # 3. Fast extraction: DASH sidx byte-range seek for mp4_dash VODs, else HLS range-seek
     reconnect_args = [
         "-reconnect",
@@ -290,13 +288,15 @@ def extract_keyframe(
     ]
 
     if stream_url and "m3u8" not in stream_url.lower():
-        if _extract_frame_via_dash_sidx(stream_url, ts_seconds, target_file, vid_id, ts_tag):
+        if _extract_frame_via_dash_sidx(stream_url, ts_seconds, pathlib.Path(target_abs), vid_id, ts_tag):
             logger.info(f"Extracted frame at {ts_formatted} via DASH sidx byte-range seek.")
 
     if stream_url and (not target_file.exists() or target_file.stat().st_size == 0):
         cmd_ffmpeg = [
             "ffmpeg",
             "-y",
+            "-protocol_whitelist",
+            _REMOTE_PROTOCOL_WHITELIST,
             *reconnect_args,
             "-ss",
             ts_formatted,
@@ -308,7 +308,7 @@ def extract_keyframe(
             "1",
             "-q:v",
             "2",
-            str(target_file),
+            target_abs,
             "-loglevel",
             "error",
         ]
@@ -323,6 +323,8 @@ def extract_keyframe(
             cmd_ffmpeg_retry = [
                 "ffmpeg",
                 "-y",
+                "-protocol_whitelist",
+                _REMOTE_PROTOCOL_WHITELIST,
                 *reconnect_args,
                 "-i",
                 stream_url,
@@ -334,7 +336,7 @@ def extract_keyframe(
                 "1",
                 "-q:v",
                 "2",
-                str(target_file),
+                target_abs,
                 "-loglevel",
                 "error",
             ]
@@ -344,6 +346,7 @@ def extract_keyframe(
                 logger.warning(f"ffmpeg post-seek timed out at {ts_formatted}.")
 
     # 4. Fallback 3: yt-dlp section download if direct stream seek failed or stream_url is empty
+    clip_stderr = ""
     if not target_file.exists() or target_file.stat().st_size == 0:
         logger.info(f"Direct stream seek failed; falling back to yt-dlp section download for {url} at {ts_formatted}...")
         clip_start = max(0.0, ts_seconds - 1.0)
@@ -364,7 +367,8 @@ def extract_keyframe(
                 safe_url,
             ]
             try:
-                run_command(cmd_clip, check=False, timeout=45)
+                res_clip = run_command(cmd_clip, check=False, timeout=45)
+                clip_stderr = res_clip.stderr or ""
             except subprocess.TimeoutExpired:
                 logger.warning(f"yt-dlp section download timed out at {ts_formatted}.")
             if clip_path.exists() and clip_path.stat().st_size > 0:
@@ -382,7 +386,7 @@ def extract_keyframe(
                     "1",
                     "-q:v",
                     "2",
-                    str(target_file),
+                    target_abs,
                     "-loglevel",
                     "error",
                 ]
@@ -392,7 +396,7 @@ def extract_keyframe(
 
     if not target_file.exists() or target_file.stat().st_size == 0:
         target_file.unlink(missing_ok=True)
-        err_stderr = res_url.stderr or ""
+        err_stderr = "\n".join(part for part in (res_url.stderr or "", clip_stderr) if part).strip()
         if is_youtube_auth_error(err_stderr):
             raise RuntimeError(
                 format_ytdlp_error(
@@ -414,9 +418,10 @@ def extract_keyframe(
             "stream=width,height",
             "-of",
             "csv=s=x:p=0",
-            str(target_file),
+            target_abs,
         ],
         check=False,
+        timeout=30,
     )
     dim_str = probe.stdout.strip() if probe.returncode == 0 else f"?x{resolution}"
 

@@ -16,11 +16,13 @@ import socket
 import subprocess
 import time
 import urllib.parse
+import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("whis-tube.cookies")
 
 MAX_COOKIES_BYTES = 5 * 1024 * 1024
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 _AUTH_ERROR_MARKERS = (
     "sign in to confirm you",
@@ -93,25 +95,54 @@ def validate_http_url(url: str) -> str:
     return cleaned
 
 
+def _is_public_ip_obj(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only when an IPv4/IPv6 address object is globally routable and non-reserved."""
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr in _CGNAT_NET:
+            return False
+        return addr.is_global and not (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+    if addr.ipv4_mapped is not None:
+        return _is_public_ip_obj(addr.ipv4_mapped)
+    if addr.sixtofour is not None:
+        return _is_public_ip_obj(addr.sixtofour)
+    if addr.teredo is not None:
+        server_ip, client_ip = addr.teredo
+        return _is_public_ip_obj(server_ip) and _is_public_ip_obj(client_ip)
+    return addr.is_global and not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
 def _is_global_ip_str(ip_str: str) -> bool:
     """Return True only when an IPv4/IPv6 address string represents a globally routable public IP."""
-    addr = ipaddress.ip_address(ip_str)
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return addr.is_global
+    return _is_public_ip_obj(ipaddress.ip_address(ip_str))
 
 
-def validate_public_http_url(url: str) -> str:
-    """Validate http(s) URL and block localhost, private, link-local (IMDS), or reserved destinations."""
+def validate_public_http_url(url: str, https_only: bool = False) -> str:
+    """Validate http(s) URL and block localhost, private, link-local (IMDS), CGNAT, or reserved destinations."""
     cleaned = validate_http_url(url)
     parsed = urllib.parse.urlparse(cleaned)
+    if https_only and parsed.scheme.lower() != "https":
+        raise ValueError("Only HTTPS URLs are allowed.")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("URL is missing a valid hostname.")
     if host == "localhost" or host.endswith(".localhost"):
         raise ValueError(f"Blocked non-public hostname: {host}")
 
-    # Direct IP literal check (handles IPv4, IPv6, and IPv4-mapped IPv6)
+    # Direct IP literal check (handles IPv4, IPv6, IPv4-mapped, 6to4, and Teredo)
     try:
         if not _is_global_ip_str(host):
             raise ValueError(f"Blocked non-public IP address: {host}")
@@ -135,6 +166,28 @@ def validate_public_http_url(url: str) -> str:
         if not _is_global_ip_str(ip_str):
             raise ValueError(f"Hostname '{host}' resolves to a non-public IP address ({ip_str}).")
     return cleaned
+
+
+class SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against public-IP (and optional HTTPS-only) SSRF rules."""
+
+    def __init__(self, https_only: bool = False) -> None:
+        super().__init__()
+        self._https_only = https_only
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        validate_public_http_url(newurl, https_only=self._https_only)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def safe_existing_file_size(path: pathlib.Path) -> int:
+    """Return file size if path is an existing non-symlink regular file, else 0."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return 0
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def sanitize_cli_option_value(value: str, label: str = "option") -> Optional[str]:
@@ -189,19 +242,13 @@ def validate_netscape_cookies_file(path: pathlib.Path) -> Tuple[bool, bool, int]
     if size <= 0 or size > MAX_COOKIES_BYTES:
         return False, False, size
 
-    has_header = False
     valid_row_count = 0
     has_youtube = False
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as fh:
             for raw_line in fh:
                 line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith("#"):
-                    low = line.lower()
-                    if "netscape http cookie file" in low or "http cookie file" in low:
-                        has_header = True
+                if not line or line.startswith("#"):
                     continue
                 parts = raw_line.rstrip("\r\n").split("\t")
                 if len(parts) >= 7:
@@ -219,13 +266,13 @@ def validate_netscape_cookies_file(path: pathlib.Path) -> Tuple[bool, bool, int]
                         and cookie_path.startswith("/")
                     ):
                         valid_row_count += 1
-                        dom_low = domain.lower()
-                        if "youtube.com" in dom_low or "google.com" in dom_low:
+                        clean_dom = domain.lower().lstrip(".")
+                        if clean_dom in ("youtube.com", "google.com") or clean_dom.endswith((".youtube.com", ".google.com")):
                             has_youtube = True
     except OSError:
         return False, False, size
 
-    valid_format = bool(valid_row_count > 0 or has_header)
+    valid_format = valid_row_count > 0
     return valid_format, has_youtube, size
 
 
@@ -279,10 +326,10 @@ def inspect_youtube_cookies(
     has_youtube = False
     size_bytes = 0
 
-    if cookies_file_env:
+    if cookies_file_env and not any(ch in cookies_file_env for ch in ("\r", "\n", "\x00")):
         cf_path = pathlib.Path(cookies_file_env).expanduser()
         valid_format, has_youtube, size_bytes = validate_netscape_cookies_file(cf_path)
-        configured = bool(not cf_path.is_symlink() and cf_path.is_file() and size_bytes > 0)
+        configured = safe_existing_file_size(cf_path) > 0
         mode = "file"
         source = "env:YTDLP_COOKIES_FILE"
         chosen_path = str(cf_path)
@@ -298,7 +345,7 @@ def inspect_youtube_cookies(
         if repo_root is not None:
             search_targets.append(("repo", repo_root / "cookies.txt"))
         for label, cand in search_targets:
-            if not cand.is_symlink() and cand.is_file() and cand.stat().st_size > 0:
+            if safe_existing_file_size(cand) > 0:
                 valid_format, has_youtube, size_bytes = validate_netscape_cookies_file(cand)
                 configured = True
                 mode = "file"
@@ -375,7 +422,12 @@ def import_cookies_file(
 
     moved = False
     if src_resolved != dest_resolved:
-        data = src_resolved.read_bytes()
+        with open(src_resolved, "rb") as in_fh:
+            data = in_fh.read(MAX_COOKIES_BYTES + 1)
+        if not data or len(data) > MAX_COOKIES_BYTES:
+            raise ValueError(
+                f"Cookies file size is invalid or exceeds {MAX_COOKIES_BYTES} byte limit: {src.name}"
+            )
         tmp_path = dest_resolved.with_name(f".{dest_resolved.name}.{os.getpid()}.{time.time_ns()}.tmp")
         fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
