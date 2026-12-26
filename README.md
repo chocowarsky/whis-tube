@@ -136,10 +136,39 @@ Copy `lexicon.example.json` to `./lexicon.json` (project root) or `~/.config/whi
 
 ---
 
+### 5. Focused YouTube research
+
+Search across channels, transcribe a chosen video once, then select passages from
+the saved transcript. Search and selection print JSON and do not call Groq.
+
+```bash
+whis-tube --search "Ada Example interview" --limit 10
+whis-tube --transcribe "https://www.youtube.com/watch?v=VIDEO_ID" --output transcripts/interview.md
+whis-tube --extract-relevant transcripts/interview_raw.json --focus "Ada Example" --alias "Ada" --objective "career" --context 2
+```
+
+- Search returns up to 100 distinct video IDs per query, including short videos.
+  The results are candidates, not an exhaustive index or confirmation of identity.
+- Selection matches whole words without case or punctuation differences. Repeat
+  `--alias` for nicknames. `--objective` tags literal topic phrases in selected
+  text without admitting unrelated passages on its own.
+- Use `--include-range 12:15-13:40` (repeatable) for intervals a reviewer has
+  identified from context, including first-person answers with no name. Use
+  `--context 0` to omit neighboring segments. Overlaps appear only once.
+- Results include the original zero-based segment index, transcript text,
+  timestamps, watch link, confidence flags, and speaker label if supplied.
+  `context_only` is background, not attribution. Review flags and unknown
+  speakers against the video. A `no_match` result needs review, especially
+  for interviews. This is a deterministic filter, not speaker identification.
+- The tool reads the original `*_raw.json` without modifying it. Save results
+  separately, for example under the ignored `transcripts/` directory.
+
 ## 🧰 Available MCP Tools
 
 | Tool Name | Description | Arguments |
 | :--- | :--- | :--- |
+| `search_youtube` | Search YouTube across channels without downloading media. | `query`, `limit` (1–100) |
+| `extract_relevant_segments` | Return timestamped candidates and context from a saved transcript. | `raw_path`, `focus`, optional `aliases`, `objectives`, `context`, `include_ranges` |
 | `setup_youtube_cookies` | Checks YouTube cookies & JS runtime readiness, prints OS-aware export instructions, or safely validates/imports an exported Netscape `cookies.txt` (never exposes cookie contents). | `action` (`"status"`/`"guide"`/`"import"`), `source_path` (str, optional), `move` (bool, default `true`) |
 | `transcribe_youtube` | Downloads original audio, chunks at silence (<25MB), and transcribes verbatim into timestamped `.md` and structured `_raw.json` with universal code-switching, prompt-echo flagging & PID lock. | `url` (str), `output_path` (str, optional), `language` (str, optional), `glossary` (str, optional), `preset` (str, default `"auto"`) |
 | `extract_keyframe` | Extracts native Full HD (`1080p` default) or `720p` frames at exact timestamps (`HH:MM:SS`) via HLS `m3u8` or DASH `sidx` byte-range seek and returns relative `frames/` embed snippets. | `url` (str), `timestamp` (str), `output_path` (str, optional), `resolution` (int, default `1080`) |

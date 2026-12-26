@@ -34,6 +34,8 @@ from .audit import (
 )
 from .config import DEFAULT_KEYS_PATH, MODEL, REPO_ROOT
 from .groq_pool import KeyPool, QuotaExhausted, load_groq_keys_with_sources
+from .research import extract_relevant_segments as _extract_relevant_segments
+from .research import search_youtube as _search_youtube
 from .runtime import (
     ensure_runtime_binaries,
     format_youtube_cookies_guide,
@@ -66,6 +68,30 @@ mcp = FastMCP(
         "frame extraction pipeline powered by Groq Whisper Large V3 and FFmpeg HLS range-seek."
     ),
 )
+
+
+@mcp.tool()
+async def search_youtube(query: str, limit: int = 30) -> str:
+    """Search across YouTube channels (1–100 results). Returns JSON candidates, including Shorts."""
+    results = await asyncio.to_thread(_search_youtube, query, limit)
+    return json.dumps(results, ensure_ascii=False)
+
+
+@mcp.tool()
+async def extract_relevant_segments(
+    raw_path: str, focus: str, aliases: Optional[list[str]] = None, objectives: Optional[list[str]] = None,
+    context: int = 2, include_ranges: Optional[list[str]] = None,
+) -> str:
+    """Read a Whis-Tube *_raw.json transcript. Return JSON candidates, not verified claims.
+
+    Match focus or aliases and add context segments per side. Objectives only tag selected text.
+    Use include_ranges like ["01:20-02:10"] for passages identified by a reviewer.
+    A missing speaker is unknown. No match does not establish absence.
+    """
+    result = await asyncio.to_thread(
+        _extract_relevant_segments, raw_path, focus, aliases, objectives, context, include_ranges
+    )
+    return json.dumps(result, ensure_ascii=False)
 
 
 # ── Tool 1: transcribe_youtube ──────────────────────────────────────────────
@@ -562,7 +588,15 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-quota", action="store_true", help="Show Groq key pool & binary readiness.")
     parser.add_argument("--info", metavar="URL", help="Fetch YouTube video metadata.")
     parser.add_argument("--list-channel", metavar="CHANNEL_URL", help="List channel videos chronologically.")
-    parser.add_argument("--limit", type=int, default=30, help="Max videos for --list-channel (default: 30).")
+    parser.add_argument("--limit", type=int, default=30, help="Max videos for --list-channel / --search.")
+    research = parser.add_mutually_exclusive_group()
+    research.add_argument("--search", metavar="QUERY", help="Search YouTube across channels. Prints JSON.")
+    research.add_argument("--extract-relevant", metavar="RAW_JSON", help="Select transcript segments as JSON.")
+    parser.add_argument("--focus", default="", help="Subject or phrase for --extract-relevant.")
+    parser.add_argument("--alias", action="append", help="Alternative subject name (repeatable).")
+    parser.add_argument("--objective", action="append", help="Tag a topic within selected text (repeatable).")
+    parser.add_argument("--context", type=int, default=2, help="Adjacent segments per side (0–20).")
+    parser.add_argument("--include-range", action="append", help="Include START-END, e.g. 01:20-02:10.")
     parser.add_argument(
         "--sort",
         choices=("oldest_first", "newest_first"),
@@ -629,7 +663,21 @@ def main():
         sys.exit(_run_bootstrap(doctor_only=True))
 
     output: Optional[str] = None
-    if args.check_quota:
+    if args.search is not None or args.extract_relevant is not None:
+        try:
+            if args.search is not None:
+                output = asyncio.run(search_youtube(args.search, args.limit))
+            else:
+                output = asyncio.run(extract_relevant_segments(
+                    args.extract_relevant, args.focus, args.alias, args.objective, args.context,
+                    args.include_range,
+                ))
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"Research error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+    elif args.check_quota:
         output = asyncio.run(check_groq_quota())
     elif args.cookies_status:
         output = asyncio.run(setup_youtube_cookies(action="status"))
