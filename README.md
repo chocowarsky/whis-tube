@@ -143,10 +143,17 @@ the saved transcript. Search and selection print JSON and do not call Groq.
 
 ```bash
 whis-tube --search "Ada Example interview" --limit 10
-whis-tube --transcribe "https://www.youtube.com/watch?v=VIDEO_ID" --output transcripts/interview.md
+whis-tube --transcribe "https://www.youtube.com/watch?v=VIDEO_ID" --transcript-only --output transcripts/interview.md
 whis-tube --extract-relevant transcripts/interview_raw.json --focus "Ada Example" --alias "Ada" --objective "career" --context 2
 ```
 
+- For text research, `--transcript-only` (MCP/Python: `transcript_only=True`)
+  requires an audio-only stream and ignores external yt-dlp config. If audio
+  is unavailable the request fails without downloading a combined video.
+  Keep the timestamped Markdown and raw JSON. Skip screenshots, keyframe
+  extraction and visual report audits. Resolve flagged words using surrounding
+  text or audio, otherwise mark them uncertain. Default transcription retains
+  its mixed-stream fallback. Keyframes remain a separate tool.
 - Search returns up to 100 distinct video IDs per query, including short videos.
   The results are candidates, not an exhaustive index or confirmation of identity.
 - Selection matches whole words without case or punctuation differences. Repeat
@@ -170,7 +177,7 @@ whis-tube --extract-relevant transcripts/interview_raw.json --focus "Ada Example
 | `search_youtube` | Search YouTube across channels without downloading media. | `query`, `limit` (1–100) |
 | `extract_relevant_segments` | Return timestamped candidates and context from a saved transcript. | `raw_path`, `focus`, optional `aliases`, `objectives`, `context`, `include_ranges` |
 | `setup_youtube_cookies` | Checks YouTube cookies & JS runtime readiness, prints OS-aware export instructions, or safely validates/imports an exported Netscape `cookies.txt` (never exposes cookie contents). | `action` (`"status"`/`"guide"`/`"import"`), `source_path` (str, optional), `move` (bool, default `true`) |
-| `transcribe_youtube` | Downloads original audio, chunks at silence (<25MB), and transcribes verbatim into timestamped `.md` and structured `_raw.json` with universal code-switching, prompt-echo flagging & PID lock. | `url` (str), `output_path` (str, optional), `language` (str, optional), `glossary` (str, optional), `preset` (str, default `"auto"`) |
+| `transcribe_youtube` | Downloads original audio, chunks at silence (<25MB), and transcribes verbatim into timestamped `.md` and structured `_raw.json` with universal code-switching, prompt-echo flagging & PID lock. | `url` (str), `output_path` (str, optional), `language` (str, optional), `glossary` (str, optional), `preset` (str, default `"auto"`), `transcript_only` (bool, default `false`) |
 | `extract_keyframe` | Extracts native Full HD (`1080p` default) or `720p` frames at exact timestamps (`HH:MM:SS`) via HLS `m3u8` or DASH `sidx` byte-range seek and returns relative `frames/` embed snippets. | `url` (str), `timestamp` (str), `output_path` (str, optional), `resolution` (int, default `1080`) |
 | `get_video_info` | Retrieves video metadata plus deterministic channel slug, `@handle`, asset type (`videos`/`livestreams`), sanitized title, recommended paths, and long-run timeout hint. | `url` (str) |
 | `scaffold_channel_workspace` | Creates/updates standardized `youtube-research/<slug>/` folders and strict Windows CRLF (`\r\n`) master catalogs with accurate Done/Pending counters. | `workspace_root`, `channel_name`, `channel_url`, `channel_slug`, `video_id`, `title`, `duration`, `asset_type`, `status` |

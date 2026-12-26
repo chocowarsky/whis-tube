@@ -16,9 +16,19 @@ This SOP is engineered to produce **consistent, exhaustive, zero-defect research
 
 ---
 
-## Non-Negotiable Execution Contract (Zero Shortcuts)
+## Transcript-only research
 
-Every agent running this skill **MUST** follow all 7 rules below without exception:
+When the task calls for transcript-only research, use this section and stop before
+the visual workflow below. Run `--transcribe URL --transcript-only` or use
+`transcribe_youtube(..., transcript_only=True)`. Reuse existing raw transcripts.
+Read the full text in manageable sections and use `--extract-relevant` to locate
+candidates. Verify speakers, names and numbers against context or audio. Keep
+timestamps and mark unresolved details uncertain. Skip all image capture, frame
+inspection, visual workspace scaffolding and visual audits. Never retry with video.
+
+## Visual research execution contract
+
+For visual reports, follow all 7 rules below:
 
 1. **100% Full Transcript Read (Never Skim or Stop Early):** Check the total line count of the raw `.md` transcript (`wc -l`) and read **every single line from line 1 to EOF** in sequential chunks of at most `800` lines (`1–800`, `801–1600`, `1601–2400`, ...). Never write analysis from partial reads or memory.
 2. **Progressive Block Notes on Long Runs (`>= 45 min` / `> 1,000 lines`):** As you read each transcript chunk, extract structured notes for **every 10–15 minute topical block** so details from the middle and final hours are never lost or compressed.

@@ -104,6 +104,7 @@ async def transcribe_youtube(
     language: str = "",
     glossary: str = "",
     preset: str = "auto",
+    transcript_only: bool = False,
 ) -> str:
     """Download audio, apply silence-detected chunking (<25MB), and transcribe verbatim
     via Groq Whisper Large V3 with timestamped segment accuracy and bilingual code-switching.
@@ -119,6 +120,8 @@ async def transcribe_youtube(
         preset: Domain preset(s) for code-switching ('auto', 'none', or comma-separated names
                 such as 'tech', 'finance', 'crypto', 'medical', 'gaming', 'business', or custom
                 presets defined in lexicon.json). Defaults to 'auto'.
+        transcript_only: Require audio-only streams for text research. Never request
+                         frames or visual audits in this mode. Review uncertain text with audio.
     """
     logger.info(f"Received transcribe request: {url}")
     try:
@@ -132,6 +135,7 @@ async def transcribe_youtube(
                 language=language or None,
                 glossary=glossary,
                 preset=preset,
+                transcript_only=transcript_only,
             ),
         )
         active_presets = res.get("active_presets") or []
@@ -611,6 +615,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--resolution", type=int, default=1080, help="Keyframe height: 1080 or 720 (default: 1080).")
     parser.add_argument("--transcribe", metavar="URL", help="Transcribe a YouTube video verbatim.")
+    parser.add_argument("--transcript-only", action="store_true",
+                        help="Require audio-only downloads for --transcribe. No visual review.")
     parser.add_argument("--output", default="", help="Output file or directory for --transcribe / --keyframe.")
     parser.add_argument("--language", default="", help="Language code override for --transcribe (e.g. id, en).")
     parser.add_argument("--glossary", default="", help="Comma-separated glossary terms for --transcribe.")
@@ -655,7 +661,10 @@ def main():
         mcp.run()
         return
 
-    args = _build_cli_parser().parse_args()
+    parser = _build_cli_parser()
+    args = parser.parse_args()
+    if args.transcript_only and (not args.transcribe or args.keyframe or args.audit_report or args.scaffold):
+        parser.error("--transcript-only requires --transcribe and excludes visual operations.")
 
     if args.setup:
         sys.exit(_run_bootstrap(doctor_only=False))
@@ -708,6 +717,7 @@ def main():
                 language=args.language,
                 glossary=args.glossary,
                 preset=args.preset,
+                transcript_only=args.transcript_only,
             )
         )
     elif args.scaffold:

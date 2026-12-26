@@ -54,10 +54,11 @@ logger = logging.getLogger("whis-tube.audio")
 _SAFE_FORMAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 
-def get_video_info(url: str) -> Dict[str, Any]:
+def get_video_info(url: str, *, transcript_only: bool = False) -> Dict[str, Any]:
     """Fetch video metadata via yt-dlp."""
     safe_url = validate_http_url(url)
-    res = run_command(get_ytdlp_base() + ["--dump-json", "--", safe_url], check=False, timeout=90)
+    opts = ["--ignore-config", "--skip-download", "--no-write-thumbnail"] if transcript_only else []
+    res = run_command(get_ytdlp_base() + opts + ["--dump-json", "--", safe_url], check=False, timeout=90)
     if res.returncode != 0:
         raise RuntimeError(
             format_ytdlp_error(
@@ -115,24 +116,32 @@ def pick_audio_format(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return max(cands, key=rank)
 
 
-def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[str, Any]]:
+def download_audio(
+    url: str, info: Dict[str, Any], *, transcript_only: bool = False,
+) -> Tuple[pathlib.Path, Dict[str, Any]]:
     """Download highest-fidelity raw audio track with caching."""
     safe_url = validate_http_url(url)
     vid = sanitize_filename(str(info.get("id") or "video"))
     fmt = pick_audio_format(info)
     attempts: List[Tuple[str, List[str], bool]] = []
-    if fmt:
+    selector = None
+    if fmt and (not transcript_only or fmt.get("vcodec") == "none"):
         fmt_id = str(fmt.get("format_id") or "")
-        if _SAFE_FORMAT_ID_RE.match(fmt_id):
-            attempts.append((fmt_id, [], False))
+        if _SAFE_FORMAT_ID_RE.fullmatch(fmt_id):
+            selector = f"bestaudio[format_id={fmt_id}]" if transcript_only else fmt_id
+            attempts.append((selector, [], False))
         else:
             logger.warning(f"Skipping unsafe format_id from video metadata: {fmt_id!r}")
     attempts.append(("bestaudio", [], False))
-    attempts.append(("ba/18/b", ["--extractor-args", "youtube:player_client=android"], True))
+    fallback = "bestaudio" if transcript_only else "ba/18/b"
+    attempts.append((fallback, ["--extractor-args", "youtube:player_client=android"], not transcript_only))
+    opts = ["--ignore-config", "--no-write-thumbnail"] if transcript_only else []
 
     last_stderr = ""
     for fsel, extra, degraded in attempts:
         tag = re.sub(r"[^A-Za-z0-9-]", "_", fsel)
+        if transcript_only:
+            tag = "audio_only_" + tag
         cached = [
             c for c in SCRATCH_DIR.glob(f"yt_{vid}.{tag}.*")
             if not c.name.endswith((".part", ".ytdl", ".flac"))
@@ -145,7 +154,8 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
         else:
             logger.info(f"Downloading audio with format selector '{fsel}'...")
             p = run_command(
-                get_ytdlp_base() + extra + ["-f", fsel, "-o", str(SCRATCH_DIR / f"yt_{vid}.{tag}.%(ext)s"), "--", safe_url],
+                get_ytdlp_base() + opts + extra
+                + ["-f", fsel, "-o", str(SCRATCH_DIR / f"yt_{vid}.{tag}.%(ext)s"), "--", safe_url],
                 check=False,
                 timeout=1800,
             )
@@ -185,7 +195,7 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
             continue
 
         st = (probe.get("streams") or [{}])[0]
-        chosen = bool(fmt) and fsel == str(fmt.get("format_id") if fmt else "")
+        chosen = fsel == selector
 
         def _safe_int(val: Any) -> int:
             if val is None:
@@ -218,6 +228,8 @@ def download_audio(url: str, info: Dict[str, Any]) -> Tuple[pathlib.Path, Dict[s
             logger.warning("Using degraded progressive fallback audio.")
         return path, meta
 
+    if transcript_only:
+        raise RuntimeError(f"Audio-only download failed for {vid}. Video fallback disabled.")
     raise RuntimeError(
         format_ytdlp_error(
             RuntimeError(f"All audio download attempts failed for {vid}"),
@@ -601,6 +613,7 @@ def _load_fresh_completed_result(
     info: Dict[str, Any],
     t0: float,
     max_age_s: float = 600.0,
+    transcript_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """If an in-flight transcription just finished writing output files, return its summary."""
     if not (out_file.is_file() and raw_file.is_file()):
@@ -611,6 +624,8 @@ def _load_fresh_completed_result(
         if (time.time() - raw_file.stat().st_mtime) > max_age_s:
             return None
         raw = json.loads(raw_file.read_text(encoding="utf-8"))
+        if transcript_only and not (raw.get("pipeline") or {}).get("transcript_only"):
+            return None
         segs = raw.get("segments") or []
         cs = ((raw.get("pipeline") or {}).get("code_switch")) or {}
         r_info = raw.get("info") or {}
@@ -644,6 +659,7 @@ def transcribe_video(
     language: Optional[str] = None,
     glossary: str = "",
     preset: str = "auto",
+    transcript_only: bool = False,
 ) -> Dict[str, Any]:
     """Run full verbatim audio transcription pipeline with multi-key Groq Whisper Large V3."""
     ensure_runtime_binaries()
@@ -655,7 +671,7 @@ def transcribe_video(
         )
     pool = KeyPool(keys)
 
-    info = get_video_info(url)
+    info = get_video_info(url, transcript_only=transcript_only)
     vid = sanitize_filename(str(info.get("id") or "video"))
     title = info.get("title") or f"Video_{vid}"
     duration = int(info.get("duration") or 0)
@@ -696,12 +712,12 @@ def transcribe_video(
     lock_path, waited_for_active = _acquire_video_lock(vid)
     try:
         if waited_for_active:
-            completed = _load_fresh_completed_result(out_file, raw_file, info, t0)
+            completed = _load_fresh_completed_result(out_file, raw_file, info, t0, transcript_only=transcript_only)
             if completed is not None:
                 logger.info(f"Reusing freshly completed transcription for '{vid}' at {out_file.name}")
                 return completed
 
-        src, audio_meta = download_audio(url, info)
+        src, audio_meta = download_audio(url, info, transcript_only=transcript_only)
         flac = to_flac16k(src)
         real_dur = ffprobe_duration(flac)
         bounds, reused = load_or_make_plan(vid, flac, real_dur)
@@ -816,6 +832,7 @@ def transcribe_video(
         preset_summary = ", ".join(active_presets) if active_presets else "neutral"
 
         # Build verbatim Markdown
+        review = "audio and transcript context" if transcript_only else "video frames and context"
         a = audio_meta
         lines = [
             f"# {title}",
@@ -830,7 +847,7 @@ def transcribe_video(
             f"- **Preprocessing:** Lossless FLAC 16 kHz mono (clarity filter & SoX resampler), {len(bounds)} silence-aligned chunk(s)",
             f"- **Key Pool:** {pool.live()} valid of {len(keys)} Groq keys",
             f"- **Chunk Cuts:** " + ("; ".join(f"{fmt_ts(e)} ({h})" for _, e, h in bounds[:-1]) if len(bounds) > 1 else "None (single chunk)"),
-            f"- **Low-Confidence Segments:** {len(flagged)} of {len(segments)} (flagged for video frame verification)",
+            f"- **Low-Confidence Segments:** {len(flagged)} of {len(segments)} (verify with {review})",
             f"- **Extracted Date:** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             "",
             "---",
@@ -846,7 +863,7 @@ def transcribe_video(
                 "",
                 "---",
                 "",
-                "## Low-Confidence Segments (Verify with Video Frames / Context)",
+                f"## Low-Confidence Segments (verify with {review})",
                 "",
             ]
             for s in flagged:
@@ -869,6 +886,7 @@ def transcribe_video(
                     },
                     "audio": audio_meta,
                     "pipeline": {
+                        "transcript_only": transcript_only,
                         "model": MODEL,
                         "temperature": 0,
                         "preprocess": "flac_16k_mono_soxr_clarity",

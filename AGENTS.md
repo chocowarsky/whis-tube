@@ -73,7 +73,7 @@ After running `python3 bootstrap.py --doctor --json`, ALWAYS inspect `cookies_co
 Start over stdio with `python3 bootstrap.py --serve` or `./.venv/bin/python -m whis_tube.server`.
 Available MCP tools:
 - `setup_youtube_cookies(action="status", source_path="", move=True)` (`"status"`, `"guide"`, or `"import"` — never exposes cookie values)
-- `transcribe_youtube(url, output_path="", language="", glossary="", preset="auto")`
+- `transcribe_youtube(url, output_path="", language="", glossary="", preset="auto", transcript_only=False)`
 - `extract_keyframe(url, timestamp, output_path="", resolution=1080)` (supports HLS `m3u8` range-seek + fast DASH `sidx` byte-range seek for `mp4_dash` VODs)
 - `get_video_info(url)` (includes channel handle/slug, asset type, sanitized title, and long-run timeout hint)
 - `list_channel_videos(channel_url, limit=30, sort_order="oldest_first")`
@@ -98,5 +98,10 @@ Every tool works directly via `./.venv/bin/whis-tube`. For videos/livestreams `>
 ```
 
 ## 4. Channel Research SOP
+
+For transcript-only research use `--transcribe URL --transcript-only` or
+`transcribe_youtube(..., transcript_only=True)`. Review the full transcript
+and timestamped passages. Skip the visual SOP, frames and visual audits.
+If audio-only download fails, report it without switching to video.
 
 For full YouTube channel or livestream intelligence workflows, follow [SKILL.md](SKILL.md) (and [skills/youtube-whisper/SKILL.md](skills/youtube-whisper/SKILL.md)).
