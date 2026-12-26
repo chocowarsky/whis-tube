@@ -128,7 +128,8 @@ def download_audio(
     if fmt and (not transcript_only or fmt.get("vcodec") == "none"):
         fmt_id = str(fmt.get("format_id") or "")
         if _SAFE_FORMAT_ID_RE.fullmatch(fmt_id):
-            selector = f"bestaudio[format_id={fmt_id}]" if transcript_only else fmt_id
+            # Older yt-dlp treats unquoted numeric IDs as numbers, but format_id is text.
+            selector = f"bestaudio[format_id='{fmt_id}']" if transcript_only else fmt_id
             attempts.append((selector, [], False))
         else:
             logger.warning(f"Skipping unsafe format_id from video metadata: {fmt_id!r}")
